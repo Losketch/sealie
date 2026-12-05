@@ -143,6 +143,7 @@ def build_chunk(rows, svg_dir, folder, family):
     identity = hashlib.sha256(json.dumps({'rows':rows,'family':family,
         'tool':digest(__file__),'backend':digest(Path(__file__).with_name('compact_backend.py')),
         'reader':digest(Path(read_svg.__code__.co_filename)),
+        'bezier':digest(Path(__file__).with_name('bezier_fit.py')),
         'legacy':digest(Path(expand_polylines.__code__.co_filename)),
         'fonttools':fontTools.__version__,'skia_pathops':pathops.__version__},sort_keys=True).encode()).hexdigest()
     marker = folder/'complete.json'
@@ -306,7 +307,12 @@ def build(svg_dir, output, cache, family='Sealie', chunk_size=64, woff2=False, w
             'svg_manifest_sha256':digest(svg_dir/'manifest.json'),
             'axis':{'tag':'wght','minimum':300,'default':400,'maximum':700},
             'pen_widths':dict(zip(map(str,WEIGHTS),WIDTHS)),
-            'backend':'analytic round strokes; compatible legacy fallback per glyph',
+            'backend':'fitted cubic centerlines; analytic round strokes; compatible legacy fallback per glyph',
+            'centerline_bezier_fit':{'algorithm':'Schneider-style least-squares cubic fitting',
+                                     'input_vertex_error_target':0.4,
+                                     'corner_turn_degrees':55.0,
+                                     'source_svg_rewritten':False},
+            'true_type_outline':'quadratic Bezier (glyf)',
             'fallback_glyphs':[cp for r in reports for cp in r['fallbacks']],
             'source_polylines_simplified':False,'chunk_size':chunk_size,
             'elapsed_seconds':time.monotonic()-started,

@@ -1,8 +1,9 @@
 """Analytic round-cap/round-join SVG stroke expansion (OFL-1.1).
 
-Requires skia-pathops==0.9.2. Source polylines are not simplified. Variable
-builders must compare topology at all masters, and use the legacy expansion
-for every master of a glyph when Skia's offset-join topology changes.
+Requires skia-pathops==0.9.2. Source SVG polylines are fitted to cubic Bezier
+centerlines at build time; source files are not rewritten. Variable builders
+compare topology at all masters and use the compatible legacy expansion for
+every master of a glyph when Skia's offset-join topology changes.
 
 Skia closes every inner join by drawing back to the centerline vertex and out
 again. Those zero-width spikes, and the swallowtail loops left where a curve is
@@ -17,6 +18,8 @@ import pathops
 from fontTools.pens.recordingPen import RecordingPen
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.ttLib.tables._g_l_y_f import flagOverlapSimple
+from fontTools.pens.cu2quPen import Cu2QuPen
+from bezier_fit import fit_polyline
 
 FOLD_WINDOW = 256  # Contour edges searched beyond an edge for a fold crossing.
 FOLD_STEP = 4      # First search window; widened once shorter loops are gone.
@@ -414,8 +417,11 @@ def _ring_is_filled(points, radius):
 def _stroke(points, closed, radius):
     path = pathops.Path()
     path.moveTo(*points[0])
-    for point in points[1:]:
-        path.lineTo(*point)
+    for control_1, control_2, endpoint in fit_polyline(points, closed):
+        if control_1 is None:
+            path.lineTo(*endpoint)
+        else:
+            path.cubicTo(*control_1, *control_2, *endpoint)
     if closed:
         path.close()
     elif len(points) == 1:
@@ -424,8 +430,28 @@ def _stroke(points, closed, radius):
                 pathops.LineJoin.ROUND_JOIN, 4)
     path.convertConicsToQuads(0.05 * radius / 15)
     recording = RecordingPen()
-    path.draw(recording)
+    # TrueType glyf outlines are quadratic. Convert any cubic offset curves
+    # emitted by PathOps to quadratic Beziers before fold repair and encoding.
+    path.draw(Cu2QuPen(recording, 0.05 * radius / 15))
     return recording.value
+
+
+def _has_implicit_qcurve_start(contour):
+    """True for a TrueType contour made entirely of off-curve points."""
+    return any(operator == 'qCurveTo' and arguments and arguments[-1] is None
+               for operator, arguments in contour)
+
+
+def _contour_points(contour):
+    return [point for _, arguments in contour for point in arguments
+            if point is not None]
+
+
+def _replay_contour(contour, pen):
+    """Replay points while preserving qCurveTo's terminal None sentinel."""
+    for operator, arguments in contour:
+        getattr(pen, operator)(*(None if point is None else tuple(point)
+                                 for point in arguments))
 
 
 def _draw_repaired(value, pen, centerline, radius):
@@ -433,16 +459,23 @@ def _draw_repaired(value, pen, centerline, radius):
     repaired = 0
     contour = []
     for operator, arguments in value:
-        contour.append((operator, [list(point) for point in arguments]))
+        contour.append((operator, [None if point is None else list(point)
+                                   for point in arguments]))
         if operator not in ('closePath', 'endPath'):
             continue
-        points = [point for _, arguments in contour for point in arguments]
+        # qCurveTo(..., None) is a valid all-off-curve TrueType contour. Its
+        # start is an implied midpoint, not an explicit point. fold_repair
+        # works on explicit contour vertices, so preserve this contour as-is.
+        if _has_implicit_qcurve_start(contour):
+            _replay_contour(contour, pen)
+            contour = []
+            continue
+        points = _contour_points(contour)
         on_curve = [operator != 'qCurveTo' or index == len(arguments) - 1
                     for operator, arguments in contour
                     for index in range(len(arguments))]
         repaired += fold_repair(points, centerline, radius, on_curve=on_curve)
-        for name, arguments in contour:
-            getattr(pen, name)(*[tuple(point) for point in arguments])
+        _replay_contour(contour, pen)
         contour = []
     return repaired
 
@@ -457,18 +490,21 @@ def _draw_filled_ring(value, pen, centerline, radius):
     """
     contours, contour = [], []
     for operator, arguments in value:
-        contour.append((operator, [list(point) for point in arguments]))
+        contour.append((operator, [None if point is None else list(point)
+                                   for point in arguments]))
         if operator in ('closePath', 'endPath'):
             contours.append(contour)
             contour = []
     segments = list(zip(centerline, centerline[1:]))
     limit = radius - FOLD_MARGIN
-    buried = [all(_segment_distance(point, segments) < limit
-                  for _, arguments in contour for point in arguments)
-              for contour in contours]
+    implicit = [_has_implicit_qcurve_start(contour) for contour in contours]
+    buried = [False if has_implicit else
+              all(_segment_distance(point, segments) < limit
+                  for point in _contour_points(contour))
+              for contour, has_implicit in zip(contours, implicit)]
     edge = None
-    for contour, inside in zip(contours, buried):
-        if inside:
+    for contour, inside, has_implicit in zip(contours, buried, implicit):
+        if inside or has_implicit:
             continue
         previous = None
         for operator, arguments in contour:
@@ -480,9 +516,9 @@ def _draw_filled_ring(value, pen, centerline, radius):
         if edge:
             break
     folds = 0
-    for contour, inside in zip(contours, buried):
-        if inside and edge:
-            points = [point for _, arguments in contour for point in arguments]
+    for contour, inside, has_implicit in zip(contours, buried, implicit):
+        if inside and edge and not has_implicit:
+            points = _contour_points(contour)
             # Start apart from the rest so the contour keeps two distinct
             # points; a closing duplicate of the start must stay one, because
             # the pen drops it and every master needs the same point count.
@@ -493,8 +529,7 @@ def _draw_filled_ring(value, pen, centerline, radius):
             if closes:
                 points[-1][0], points[-1][1] = edge[0]
             folds += 1
-        for name, arguments in contour:
-            getattr(pen, name)(*[tuple(point) for point in arguments])
+        _replay_contour(contour, pen)
     return folds
 
 

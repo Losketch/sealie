@@ -53,6 +53,12 @@ ROOT_ATTRIBUTES = {'viewBox', 'data-codepoint', 'data-advance', 'data-schema'}
 
 
 def sha256(data):
+    """Hash SVG bytes canonically across Git newline-conversion settings."""
+    # All call sites hash SVG documents. Git for Windows can check these files
+    # out with CRLF, while their committed manifest hashes were made from LF.
+    # Normalize line endings so byte-level formatting does not break integrity
+    # checks or component synchronization on Windows.
+    data = data.replace(b'\r\n', b'\n').replace(b'\r', b'\n')
     return hashlib.sha256(data).hexdigest()
 
 

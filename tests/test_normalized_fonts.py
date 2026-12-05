@@ -2,17 +2,37 @@
 from pathlib import Path
 import hashlib, json, shutil, sys, tempfile, unittest
 from unittest import mock
+from fontTools.pens.recordingPen import RecordingPen
+from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.ttLib import TTFont
 from fontTools.varLib.instancer import instantiateVariableFont
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'tools'))
-from compact_backend import compact_outline, compatible_masters, signature
+from compact_backend import (compact_outline, compatible_masters, signature,
+                             _draw_repaired, _draw_filled_ring)
 from stroke_backend import expand_polylines
 from build_normalized_fonts import build, WIDTHS, WEIGHTS, STYLES
 
 
 class NormalizedFonts(unittest.TestCase):
+    def test_all_off_curve_quadratic_contours_are_preserved(self):
+        controls = [(0, 0), (100, 0), (100, 100), (0, 100)]
+        source = RecordingPen()
+        source.qCurveTo(*controls, None)
+        source.closePath()
+
+        # Both repair paths must preserve the TrueType sentinel and the exact
+        # off-curve control points. These contours have no explicit on-curves.
+        for draw in (_draw_repaired, _draw_filled_ring):
+            pen = TTGlyphPen(None)
+            folds = draw(source.value, pen, [(0, 0), (100, 100)], 10)
+            glyph = pen.glyph()
+            self.assertEqual(folds, 0)
+            self.assertEqual(glyph.numberOfContours, 1)
+            self.assertEqual(list(glyph.coordinates), controls)
+            self.assertEqual([flag & 1 for flag in glyph.flags], [0] * len(controls))
+
     def test_roundtrip_and_cached_input_integrity(self):
         fixture=ROOT/'tests/sample-svg'
         with tempfile.TemporaryDirectory() as folder:

@@ -11,7 +11,20 @@ from stroke_backend import build_font, codepoint_number
 NS='{http://www.w3.org/2000/svg}'
 TRANSFORM='matrix(1 0 0 -1 0 832)'
 
-def digest(path): return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+def digest(path):
+    """Hash source files independently of Git's Windows newline conversion.
+
+    SVG manifests are generated from LF-normalized repository content. Git for
+    Windows may check text files out with CRLF when core.autocrlf is enabled;
+    canonicalize line endings before hashing SVGs so the same source has the
+    same digest on Windows, macOS and Linux.
+    """
+    path = Path(path)
+    data = path.read_bytes()
+    if path.suffix.lower() == '.svg':
+        data = data.replace(b'\r\n', b'\n').replace(b'\r', b'\n')
+    return hashlib.sha256(data).hexdigest()
+
 def atomic(path,data):
     path=Path(path); path.parent.mkdir(parents=True,exist_ok=True)
     tmp=path.with_name(path.name+'.tmp'); tmp.write_bytes(data); os.replace(tmp,path)

@@ -57,7 +57,7 @@ class ComponentSourceTests(unittest.TestCase):
         (self.components / 'manifest.json').write_bytes(subject.json_bytes(self.atlas))
 
     def snapshot(self):
-        return {str(path.relative_to(self.root)): path.read_bytes()
+        return {path.relative_to(self.root).as_posix(): path.read_bytes()
                 for path in self.root.rglob('*') if path.is_file()}
 
     def test_one_template_updates_both_glyphs_without_changing_other_strokes_or_lineage(self):
