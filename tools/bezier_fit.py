@@ -2,7 +2,7 @@
 
 The input SVG remains an M/L/Z polyline source.  This module reconstructs
 smooth cubic centerlines at build time, with a bounded data-point error.  The
-result is then stroked by the existing Skia PathOps backend and converted to
+result is then stroked by the existing FontForge stroke backend and converted to
 quadratic Beziers for TrueType glyf outlines.
 
 Algorithm: Schneider-style least-squares cubic fitting with chord-length

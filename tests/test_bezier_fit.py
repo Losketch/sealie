@@ -1,15 +1,16 @@
-"""Regression tests for cubic centerline fitting and quadratic outline output."""
+"""Regression tests for cubic centerline fitting and FontForge bridge output."""
 from __future__ import annotations
+
 import math
 import sys
-from pathlib import Path
 import unittest
-from unittest import mock
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
 from bezier_fit import fit_polyline, _bezier
+from fontforge_bridge import serialize_strokes
 from fontTools.pens.cu2quPen import Cu2QuPen
 from fontTools.pens.recordingPen import RecordingPen
 
@@ -46,9 +47,7 @@ class BezierFitTests(unittest.TestCase):
         self.assertLessEqual(maximum, 0.4)
 
     def test_sharp_corner_is_preserved_as_a_segment_boundary(self):
-        segments = fit_polyline([
-            (0, 0), (10, 0), (20, 0), (20, 10), (20, 20)
-        ])
+        segments = fit_polyline([(0, 0), (10, 0), (20, 0), (20, 10), (20, 20)])
         self.assertEqual([segment[2] for segment in segments], [
             (20.0, 0.0), (20.0, 20.0)
         ])
@@ -101,52 +100,21 @@ class BezierFitTests(unittest.TestCase):
         self.assertIn("qCurveTo", operators)
         self.assertNotIn("curveTo", operators)
 
-    def test_stroke_backend_feeds_cubics_and_records_quadratics(self):
-        # This isolates the adapter contract from PathOps' native geometry.
-        try:
-            import compact_backend
-        except ModuleNotFoundError:
-            self.skipTest("compact_backend is supplied by the target repository")
+    def test_fontforge_bridge_serializes_fitted_cubics_and_closed_paths(self):
+        source = ((0.0, 0.0), (30.0, 80.0), (70.0, 80.0), (100.0, 0.0))
+        points = [_bezier(source, index / 40) for index in range(41)]
+        serialized = serialize_strokes([(points, False), ([(5, 5), (15, 5), (15, 15)], True)])
+        self.assertEqual(len(serialized), 2)
+        self.assertFalse(serialized[0]["closed"])
+        self.assertTrue(serialized[1]["closed"])
+        self.assertTrue(any(segment["kind"] == "cubic" for segment in serialized[0]["segments"]))
+        self.assertEqual(serialized[0]["start"], [0.0, 0.0])
 
-        class FakePath:
-            last = None
-
-            def __init__(self):
-                self.calls = []
-                FakePath.last = self
-
-            def moveTo(self, *point):
-                self.calls.append(("moveTo", point))
-
-            def lineTo(self, *point):
-                self.calls.append(("lineTo", point))
-
-            def cubicTo(self, *points):
-                self.calls.append(("cubicTo", points))
-
-            def close(self):
-                self.calls.append(("close", ()))
-
-            def stroke(self, *args):
-                self.calls.append(("stroke", args))
-
-            def convertConicsToQuads(self, *args):
-                self.calls.append(("convertConicsToQuads", args))
-
-            def draw(self, pen):
-                pen.moveTo((0, 0))
-                pen.curveTo((0, 10), (10, 10), (10, 0))
-                pen.closePath()
-
-        fake_pathops = mock.Mock()
-        fake_pathops.Path = FakePath
-        with mock.patch.object(compact_backend, "pathops", fake_pathops):
-            curve = ((0.0, 0.0), (10.0, 15.0), (20.0, 15.0), (30.0, 0.0))
-            points = [_bezier(curve, index / 20) for index in range(21)]
-            value = compact_backend._stroke(points, False, 15.0)
-        self.assertTrue(any(call[0] == "cubicTo" for call in FakePath.last.calls))
-        self.assertTrue(any(operator == "qCurveTo" for operator, _ in value))
-        self.assertFalse(any(operator == "curveTo" for operator, _ in value))
+    def test_single_point_open_stroke_becomes_a_round_cap_dot(self):
+        serialized = serialize_strokes([([(12, 34)], False)])
+        self.assertEqual(serialized[0]["start"], [12.0, 34.0])
+        self.assertEqual(serialized[0]["segments"][0]["kind"], "line")
+        self.assertAlmostEqual(serialized[0]["segments"][0]["end"][0], 12.5)
 
 
 if __name__ == "__main__":
