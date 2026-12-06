@@ -22,8 +22,6 @@ def serialize_strokes(strokes: list[tuple[list[tuple[float, float]], bool]]) -> 
             continue
 
         if len(points) == 1:
-            if closed:
-                continue
             # A tiny open segment becomes a round-capped dot in FontForge.
             x, y = points[0]
             segments = [(None, None, (x + 0.5, y))]
@@ -103,4 +101,4 @@ def build_fontforge(
         [str(executable), "-script", str(script), str(input_path), str(output_dir)],
         check=True,
     )
-    return [output_dir / f"{master['style']}.ttf" for master in masters]
+    return [output_dir / f"{master['style']}.otf" for master in masters]

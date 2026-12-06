@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""FontForge-native centerline expansion; run with ``fontforge -script``."""
+"""FontForge-native cubic centerline expansion; run with ``fontforge -script``."""
 
 import argparse
 import json
@@ -66,12 +66,12 @@ def set_glyph_outline(glyph, strokes, width):
         for contour in expanded:
             outline += contour.dup()
     glyph.setLayer(outline, 1)
-    glyph.width = 1024
+    glyph.width = FONT_UNITS_PER_EM
 
 
 def make_notdef(font):
     glyph = font.createChar(-1, ".notdef")
-    glyph.width = 1024
+    glyph.width = FONT_UNITS_PER_EM
     set_glyph_outline(glyph, [{
         "start": [160, 0],
         "segments": [
@@ -98,10 +98,9 @@ def configure_font(family, style, weight, units_per_em, ascent, descent):
 
     font = fontforge.font()
     font.encoding = "UnicodeFull"
-    # FontForge defines font.em as font.ascent + font.descent. The SVG grid is
-    # 1024 units high with its baseline at y=192, so the internal em metrics
-    # must be 832 + 192. The separate 896/-192 hhea and OS/2 line metrics below
-    # intentionally retain their existing values.
+    # FontForge defines font.em as ascent + descent. Keep its internal em
+    # metrics at 832 + 192 = 1024; hhea and OS/2 retain the independent 896/-192
+    # line metrics used by the SVG design grid.
     font.em = units_per_em
     font.is_quadratic = False
     font.ascent = units_per_em - descent
@@ -143,7 +142,7 @@ def build_master(payload, master, output_dir):
         glyph = font.createChar(int(source["codepoint"]), source["name"])
         set_glyph_outline(glyph, source["strokes"], master["stroke_width"])
 
-    output = output_dir / f"{master['style']}.ttf"
+    output = output_dir / f"{master['style']}.otf"
     font.generate(str(output), flags=GENERATION_FLAGS)
     font.close()
     if not output.is_file() or output.stat().st_size == 0:
@@ -164,7 +163,7 @@ def main():
 
     outputs = [build_master(payload, master, args.output_dir) for master in payload["masters"]]
     report = {
-        "schema_version": 1,
+        "schema_version": 2,
         "backend": "FontForge",
         "fontforge_version": str(fontforge.version()),
         "stroke": {
@@ -177,7 +176,9 @@ def main():
             "removeoverlap": STROKE_REMOVE_OVERLAP,
         },
         "glyph_count": len(payload["glyphs"]),
-        "units_per_em": int(payload["units_per_em"]),
+        "units_per_em": FONT_UNITS_PER_EM,
+        "advance": FONT_UNITS_PER_EM,
+        "outline_format": "CFF cubic OTF",
         "outline_layer": "Foreground",
         "outline_layer_index": 1,
         "outputs": [path.name for path in outputs],

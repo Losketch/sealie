@@ -22,7 +22,7 @@ Sealie 将小篆流动、舒展的结构融入简洁的等线字体。平直的�
 | 600 | SemiBold 半粗 |
 | 700 | Bold 粗体 |
 
-可变字体可在 Light 与 Bold 之间连续调整。各字重共用相同的笔画中心线，使笔画加粗时仍保留一致的字形结构。
+可变字体可在 Light 与 Bold 之间连续调整。各字重共用相同的三次 Bézier 中心线，使笔画加粗时仍保留一致的字形结构。
 
 ![Sealie 字形样张](previews/glyphs.png)
 
@@ -38,9 +38,9 @@ Sealie 覆盖 **Unicode 18 小篆区块 U+3D000–U+3FC3F**。安装后的字体
 
 ## 下载与使用
 
-[字体下载包](https://github.com/iebb/sealie/releases/latest)包含可变 TTF、五个静态 TTF、完整的 Regular 与可变 WOFF，以及许可证。各字体文件直接附在发布页面中，安装方法见[下载与安装说明](fonts/README.md)。
+[字体下载包](https://github.com/iebb/sealie/releases/latest)包含 CFF2 可变 OTF、五个静态 CFF OTF、完整的 Regular 与可变 WOFF，以及许可证。各字体文件直接附在发布页面中，安装方法见[下载与安装说明](fonts/README.md)。
 
-支持可变字体的应用可安装 `Sealie-Variable.ttf`；需要固定字重时，可选择相应的静态 TTF。Regular 对应 400。
+支持 OpenType CFF2 可变字体的应用可安装 `Sealie-Variable.otf`；需要固定字重时，可选择相应的静态 OTF。Regular 对应 400。桌面 OTF 保留三次 Bézier 轮廓；网页样张继续使用 WOFF 子集。
 
 网页可使用 [fonts/variable.css](fonts/variable.css)，按需加载较小的字符子集。样式表定义的 CSS 字体名称为 `Seal`：
 

@@ -1,58 +1,68 @@
 # Build Sealie from SVG sources
 
-`svg/` contains the complete 11,328-codepoint font source. Reusable radicals live in `components/`: **180 templates registered to 3,763 glyphs**. Sources already contain the geometric drawing, optical sizing and reviewed repairs; no private drawings, reference images or existing font outlines are needed to build them.
+`svg/` contains the complete 11,328-codepoint font source. Reusable radicals live in `components/`. Each `Uxxxxx.svg` uses `viewBox="0 0 1024 1024"`, a fixed `data-advance="1024"`, the baseline-832 group transform and a 30-unit round pen. The SVG source remains the canonical editable geometry; the build never rewrites it.
 
-Each `Uxxxxx.svg` uses a 1024-unit advance, a 30-unit round pen and exact centerline coordinates. Font software and sources use SIL Open Font License 1.1; see [LICENSE-OFL.txt](../LICENSE-OFL.txt) and [OFL-1.1.txt](../OFL-1.1.txt).
+## Output format
+
+Sealie now uses OpenType CFF outlines rather than TrueType `glyf` outlines:
+
+- Five static masters are emitted as `Light.otf`, `Regular.otf`, `Medium.otf`, `SemiBold.otf` and `Bold.otf`. Each is a CFF1 OTF and retains cubic Bézier outlines.
+- `Variable.otf` is an OpenType variable font using CFF2 and the `wght` axis (300–700).
+- `Regular.woff`, `Variable.woff` and the per-range variable WOFF subsets are web-delivery formats derived from those OTFs. `Regular.woff2` can be generated with `--woff2` by the standalone one-weight builder.
+- There is no final `glyf`/`gvar` conversion and no `Cu2Qu` stage. CFF2 variation is assembled by FontTools `varLib` from the five compatible CFF masters.
+
+All font files use 1024 UPM and 1024 advance width. FontForge's internal em metrics are 832 ascent + 192 descent; the existing hhea and OS/2 line metrics remain 896/-192. This distinction keeps the SVG grid, advance and font line metrics consistent without scaling the source outlines.
 
 ## Build
 
-With Python 3.11 or newer, run from the repository root:
+With Python 3.12 or newer and FontForge 2025-10-09, run from the repository root:
 
 ```sh
 python -m pip install -r requirements.txt
-python tools/sync_components.py --check
-python tools/build_normalized_fonts.py --svg-dir svg --output build
+fontforge -version
+python -m unittest discover -s tests
+python tools/build_normalized_fonts.py --svg-dir svg --output build --workers 2 --fontforge fontforge
 ```
 
-This creates `Light.ttf`, `Regular.ttf`, `Medium.ttf`, `SemiBold.ttf`, `Bold.ttf`, `Variable.ttf`, Regular/variable WOFFs, variable webfont subsets and a build manifest. Add `--woff2` for a Regular WOFF2. The [Build font from SVG workflow](https://github.com/iebb/sealie/actions/workflows/build-font.yml) runs the same builder and uploads artifacts; it does not automatically publish a release.
+The build creates the five static OTF masters, the CFF2 variable OTF, full WOFF files, per-range variable WOFF subsets, `variable.css` and `build-manifest.json`. The standalone `tools/svg_font.py` builder also writes a Regular WOFF2 by default; pass `--no-woff2` to omit it.
 
-The compact stroker uses pinned `skia-pathops` round caps and joins. Before stroking, the builder fits the source M/L centerlines to cubic Bézier segments using a Schneider-style least-squares fitter. The target error for source vertices is 0.4 font units; endpoints are exact, and turns of 55 degrees or more remain explicit corners. Closed smooth loops are split at four deterministic anchors. The fit is performed in memory: SVG files, their hashes, and the component atlas are not rewritten.
+The build uses FontForge as the sole stroke-expansion engine. Python validates SVG data, fits the maintained M/L centerlines to cubic Bézier segments in memory, schedules chunks and assembles the fonts. The cubic fit uses a Schneider-style least-squares fitter; endpoints are exact, the source-vertex error target is 0.4 font units, and turns of 55 degrees or more remain explicit corners. Closed smooth loops use deterministic anchors. SVG files, their hashes and the component atlas are not rewritten.
 
-PathOps expands the fitted cubic centerlines with round caps and joins. Any cubic offset curves are then converted to quadratic Bézier segments with `Cu2QuPen`, and conic arcs are converted to quadratic curves before they enter the TrueType outlines. This is intentional: TrueType `glyf` stores quadratic Béziers, while cubic outlines belong to CFF-based OpenType fonts. The result is curved outline geometry rather than a dense chain of straight outline points. Variable-font masters still undergo the existing contour-topology compatibility check; incompatible glyphs use the established compatible fallback for every weight.
+FontForge expands each source stroke independently with a circular nib, round caps and round joins. Accuracy is 0.05; extrema and simplification are disabled, and no overlap union is performed. This preserves the independently authored strokes and avoids changing their geometry during the build.
 
-Skia closes each inner join by drawing back to the centerline vertex and out again, and folds the offset into small loops where a curve is tighter than the pen. These never change the filled area but appear as hairlines and dark knots in outline views. The stroker collapses each such loop onto the point where the edge crosses itself. It does this shortest loop first, only between straight edges, and only when the loop lies inside its own stroke's ink, so counters are never filled. Where a crossing edge is a round join's quadratic, the loop collapses onto the point where the curves themselves cross and each curve is split there, so the part that remains is unchanged. A closed ring whose hole the pen fills completely has its buried inner contour folded flat onto the outer one. Terminal stubs that retrace their last segment within 0.01 units are dropped, and so is an interior back-step that retraces its line within 0.5 units. Points that are redundant at every weight are then removed. The ink is unchanged, and all five masters keep matching outline structure. The builder checks contour endpoints and on/off flags across all five masters. If compact topology changes with weight, all masters of that glyph use the original disk/rectangle stroker.
+## Variable topology
 
-Chunks contain at most 64 glyphs, with up to four workers by default; `--workers 2` lowers concurrency. Exact-input caches live under `build/.build-cache`. Finished chunks are merged as serialized glyph and variation data. Source hashes, coverage, bounds, compatible masters, metrics and serialized preservation are checked; no global variable-font instancing is needed. Final serialization and optional WOFF2 compression still require memory proportional to font size.
+The five CFF masters are checked as cubic outlines. FontTools `varLib` builds CFF2 directly from those masters and rejects incompatible charstring topology. A topology mismatch is a hard error naming the affected glyph when the underlying CFF merge reports it. There is no alternate stroker, no per-glyph fallback and no quadratic conversion that can silently change node topology.
+
+The final static OTFs are rebuilt deterministically from the CFF chunks. FontForge's repeated empty `.null` and `nonmarkingreturn` entries are checked and deduplicated; non-empty or metrically inconsistent reserved glyphs cause an error. `.notdef` must be identical across chunks. The output serializer fixes font timestamps and metadata so identical source, FontForge and FontTools versions produce byte-identical OTFs.
+
+Chunks contain at most 64 glyphs, with up to four workers by default. Exact-input chunk caches are stored under the selected cache directory. The complete variable OTF is built from the merged five full-font CFF masters; per-chunk CFF2 variable OTFs provide the webfont subsets.
 
 ## Edit glyphs or shared radicals
 
-Preserve the SVG wrapper: `viewBox="0 0 1024 1024"`, the baseline-832 group transform, codepoint, advance and round-stroke attributes. Paths accept explicit absolute `M`, `L` and terminal `Z`, with one path per stroke. Current coordinates retain six decimal places; preserve that precision when editing. Arbitrary transforms, filled shapes and other commands are rejected. Curved authoring paths should be flattened to a sufficiently fine polyline before import; the builder reconstructs cubic Bézier centerlines from those polylines.
+Preserve the SVG wrapper: `viewBox="0 0 1024 1024"`, `data-advance="1024"`, the baseline-832 group transform, codepoint and round-stroke attributes. Paths accept explicit absolute `M`, `L` and terminal `Z`, with one path per stroke. Keep the current coordinate precision. Arbitrary transforms, filled shapes and other path commands are rejected.
 
-After an intentional individual edit:
+After an intentional individual edit, refresh the manifest and rebuild:
 
 ```sh
 python tools/svg_font.py --svg-dir svg --refresh-manifest
 python tools/sync_components.py --check
-python tools/build_normalized_fonts.py --svg-dir svg --output build
+python tools/build_normalized_fonts.py --svg-dir svg --output build --workers 2
 ```
-
-Refreshing hashes records changed bytes, not visual approval. The build reads only the unique codepoints listed in `svg/manifest.json`; missing or stale files fail. Historical `authoring_source_sha256` and `authoring_geometry_sha256` fields preserve lineage, while `svg_sha256` binds the current source.
 
 For an assigned radical, edit its canonical SVG in `components/`, then run:
 
 ```sh
 python tools/sync_components.py --apply
 python tools/sync_components.py --check
-python tools/build_normalized_fonts.py --svg-dir svg --output build
+python tools/build_normalized_fonts.py --svg-dir svg --output build --workers 2
 ```
 
-Templates include exact placement. Preserve path count and closures; the updater changes only assigned paths, preserves unrelated paths and IDs, and refreshes hashes. It rejects overlapping assignments, missing paths, incompatible closures, unsupported constructs and stale glyph hashes. Different positions and allographs remain separate templates.
+Refreshing hashes records changed bytes, not visual approval. The build reads only unique codepoints listed in `svg/manifest.json`; missing or stale files fail. Historical authoring hashes preserve lineage, while `svg_sha256` binds the current source.
 
-The geometric design retains a shared optical band for ordinary forms, shorter sparse forms and naturally varying widths. See the [design policy](NORMALIZATION.md), [current geometric source report](../reports/geometric-simplification.json) and [selected geometry review](../reports/geometry-review.json). The [optical sizing](../reports/optical-sizing.json) and [optical review](../reports/optical-review.json) retain their v1.1 source identities; the earlier radical and cap reports retain their own recorded stages.
+## Validation
 
-## Validation and endpoint cleanup
-
-For development changes, the fixture suite can be run with:
+Run:
 
 ```sh
 python -m unittest discover -s tests
@@ -61,35 +71,8 @@ python tools/cleanup_centerlines.py --check
 python tools/check_composition.py --check
 ```
 
-`check_composition.py` audits every glyph against the [composition rules](COMPOSITION.md) and fails if a glyph leaves a rule it kept in the committed [report](../reports/composition.json); run it without `--check` to rewrite that report after an intentional change.
+The CFF tests validate static OTF chunk merging, reserved glyph handling, 1024 UPM/advance, deterministic serialization, CFF2 variable construction, named-weight instancing and rejection of incompatible cubic topology. The end-to-end tests additionally require FontForge 2025-10-09 and the repository's `tests/sample-svg` fixtures.
 
-`cleanup_centerlines.py` removes drawing faults far smaller than the pen from glyph sources and component templates alike: vertices closer than 0.3 units, back-steps and retraced end stubs, jitter (a jittery stroke is thinned to within 0.4 units of its drawn line) and notches (a mid-stroke detour at most 5 units deep and 24 long). It only deletes vertices, leaves closed rings, dots and endpoints alone, and keeps the paths of glyphs where thinning would change a contact. After `--apply`, refresh the manifest and run `sync_components.py --apply`. The [applied cleanup](../reports/centerline-cleanup.json) lists every changed path.
+## Downloads and browser preview
 
-The [current validation report](../reports/normalized-font-validation.json) records executed fixture tests and any exact-byte evidence reused from an earlier build. Source contact, counter, shared-component and compiled-output checks have their own revision-bound reports. An earlier fixture result alone does not validate edited glyph geometry.
-
-The tests cover mixed SVG fixtures, static/variable output, named weights, default-master geometry, webfont coverage, stale source rejection, topology fallback and component propagation. They require compatible masters, exact Regular coordinates, at most one font unit of named-instance coordinate/sidebearing error and unchanged 1024-unit advances. The legacy `tools/svg_font.py` Regular builder and its optional `SEAL_PRODUCTION_REGULAR` comparison remain historical tools, not exact-byte checks for the current compact font.
-
-The default endpoint cleaner removes only consecutive terminal vertices within 0.25 units of a fixed endpoint, preserving meaningful hooks, interior vertices and closures. Larger visible defects require focused source corrections and visual review. Shared corrections must be propagated through their templates. The optional exact-loop closure migration is separate and is not implied by the default cleanup.
-
-## Stable downloads and browser preview
-
-The [stable release](https://github.com/iebb/sealie/releases/latest) provides individual assets, including [Sealie-Variable.ttf](https://github.com/iebb/sealie/releases/latest/download/Sealie-Variable.ttf), [Sealie-Regular.ttf](https://github.com/iebb/sealie/releases/latest/download/Sealie-Regular.ttf), the other named weights, Regular/variable WOFFs, licenses and [font-hashes.json](https://github.com/iebb/sealie/releases/latest/download/font-hashes.json). No archive assembly is required. See [font downloads](../fonts/README.md).
-
-The [live specimen](https://iebb.github.io/sealie/) loads `fonts/variable.css` and the needed variable WOFF subsets, each containing at most 64 glyphs. The Pages builder versions copied font URLs from their actual bytes so new deployments load the new font revision. Current compiled outputs are bound by the [build](../reports/normalized-font-build.json) and [validation](../reports/normalized-font-validation.json) reports.
-
-The [character library](https://iebb.github.io/sealie/characters.html) lists the complete repertoire, with searchable modern equivalents and coverage measured from the actual webfont cmaps. After replacing the published webfonts and refreshing `fonts/variable/manifest.json`, run `python site/update_coverage.py` to refresh `site/coverage.json`. This local measurement uses the existing fontTools dependency; the Pages build itself uses only Python's standard library and verifies that the coverage inventory matches the deployed font files.
-
-`png/` retains 45 square Regular grid sheets. Individual 16×16 glyph PNGs are not tracked. Optional local bitmap exports belong under the ignored `build/` directory and are previews, not font sources.
-
-## Historical authoring imports
-
-The optional JSON importer recreates the original authoring export and its earlier proportional fitting. It does not include current SVG sizing, radical sharing or later repairs. Keep historical investigations in a separate output directory:
-
-```sh
-python tools/export_centerlines.py \
-  --source-root /path/to/design/strokes-individual \
-  --registry /path/to/design/quality/accepted-geometry.json \
-  --output build/historical-svg
-```
-
-Only accepted-hash registry geometry is exported; manual overrides take precedence over `auto/`. Unlisted files do not enter a build. Earlier sources remain available at the [initial checkpoint](https://github.com/iebb/sealie/tree/checkpoint-011328) and [radical/join source revision](https://github.com/iebb/sealie/tree/radical-joins-011328).
+The stable release provides the five static OTFs, the CFF2 variable OTF, Regular/variable WOFFs, hashes and licenses. The live specimen continues to load `fonts/variable.css` and the per-range WOFF subsets; the web delivery format does not change when the desktop font changes from TTF to OTF.

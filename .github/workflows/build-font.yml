@@ -93,15 +93,16 @@ jobs:
       - run: python tools/cleanup_centerlines.py --check
       - run: python tools/check_composition.py --check
 
-      - name: Build normalized fonts
+      - name: Build normalized CFF/CFF2 OpenType fonts
         run: python tools/build_normalized_fonts.py --svg-dir svg --output build --workers 2 --fontforge fontforge
 
       - uses: actions/upload-artifact@v7
         with:
-          name: Sealie-SmallSeal-normalized
+          name: Sealie-SmallSeal-normalized-OTF
           path: |
-            build/*.ttf
+            build/*.otf
             build/*.woff
+            build/*.woff2
             build/variable.css
             build/variable/*.woff
             build/build-manifest.json

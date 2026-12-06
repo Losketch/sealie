@@ -22,7 +22,7 @@ The family covers **11,328 Small Seal characters** and includes a **300–700 va
 | 600 | SemiBold |
 | 700 | Bold |
 
-The variable font moves continuously between Light and Bold. Each weight follows the same stroke centerlines, retaining the character structure as the strokes become heavier.
+The variable font moves continuously between Light and Bold. Each weight follows the same cubic centerlines, retaining the character structure as the strokes become heavier.
 
 ![Sealie character specimen](previews/glyphs.png)
 
@@ -38,9 +38,9 @@ Small Seal characters use their own Unicode codepoints. Typing an ordinary Chine
 
 ## Download and use
 
-The [font package](https://github.com/iebb/sealie/releases/latest) contains the variable TTF, five static TTFs, full Regular and variable WOFF files, and licenses. Each font file is attached directly to the release. See the [download and installation instructions](fonts/README.md).
+The [font package](https://github.com/iebb/sealie/releases/latest) contains the CFF2 variable OTF, five static CFF OTFs, full Regular and variable WOFF files, and licenses. Each font file is attached directly to the release. See the [download and installation instructions](fonts/README.md).
 
-Install `Sealie-Variable.ttf` in applications that support variable fonts, or choose a static TTF for a specific weight. Regular is 400.
+Install `Sealie-Variable.otf` in applications that support OpenType CFF2 variable fonts, or choose a static OTF for a specific weight. Regular is 400. The desktop OTFs preserve cubic Bézier outlines; the web specimen continues to use WOFF subsets.
 
 For websites, use [fonts/variable.css](fonts/variable.css). It loads small character subsets as needed and defines the CSS family name `Seal`:
 
