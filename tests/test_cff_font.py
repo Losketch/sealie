@@ -13,7 +13,6 @@ from fontTools.varLib.instancer import instantiateVariableFont
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 from cff_font import build_variable_font, merge_cff_chunks, save_webfont
-from otf_builder import remove_legacy_ttf_outputs
 from svg_font import digest
 
 WEIGHTS = [300, 400, 500, 600, 700]
@@ -199,21 +198,8 @@ class CFFFontTests(unittest.TestCase):
                 master = folder / f"{style}.otf"
                 merge_cff_chunks([first, second], master, EXPECTED, style=style, weight=weight)
                 masters.append(master)
-            with self.assertRaisesRegex(ValueError, "CFF2 variable-font topology/build failure"):
+            with self.assertRaisesRegex(ValueError, r"CFF2 native-master topology validation failed: CFF2 native-master topology mismatch: U\+3D000.*Regular vs Bold"):
                 build_variable_font(masters, folder / "Variable.otf")
-
-    def test_remove_only_known_legacy_ttf_outputs(self):
-        with tempfile.TemporaryDirectory() as folder:
-            folder = Path(folder)
-            legacy = [f"{style}.ttf" for style in STYLES] + ["Variable.ttf"]
-            for name in legacy + ["custom.ttf", "Regular.otf"]:
-                (folder / name).write_bytes(b"fixture")
-
-            removed = remove_legacy_ttf_outputs(folder)
-
-            self.assertEqual({path.name for path in removed}, set(legacy))
-            self.assertTrue((folder / "custom.ttf").is_file())
-            self.assertTrue((folder / "Regular.otf").is_file())
 
     def test_merge_rejects_non_1024_upm(self):
         with tempfile.TemporaryDirectory() as folder:

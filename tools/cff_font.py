@@ -267,6 +267,62 @@ def merge_cff_chunks(
     return target
 
 
+def _glyph_topology(glyph_set, glyph_name):
+    """Return the ordered CFF drawing operators without their coordinates."""
+    pen = RecordingPen()
+    glyph_set[glyph_name].draw(pen)
+    return tuple(operator for operator, _arguments in pen.value)
+
+
+def _first_topology_difference(reference, candidate):
+    limit = max(len(reference), len(candidate))
+    for index in range(limit):
+        left = reference[index] if index < len(reference) else "<end>"
+        right = candidate[index] if index < len(candidate) else "<end>"
+        if left != right:
+            return index, left, right
+    return None
+
+
+def validate_cff_master_topology(master_paths, expected_cmap, expected_order):
+    """Fail early if native FontForge masters are not CFF2-interpolable.
+
+    This is diagnostic only: it never inserts points, splits curves, rotates
+    contours, or modifies any source master.
+    """
+    reference_path = Path(master_paths[STYLES.index("Regular")])
+    with TTFont(reference_path, recalcBBoxes=False, recalcTimestamp=False) as reference_font:
+        reference_set = reference_font.getGlyphSet()
+        reference_signatures = {
+            name: _glyph_topology(reference_set, name)
+            for name in expected_order
+            if name not in RESERVED_GLYPHS
+        }
+
+    codepoint_by_name = {name: cp for cp, name in expected_cmap.items()}
+    for style, path in zip(STYLES, master_paths):
+        if style == "Regular":
+            continue
+        with TTFont(path, recalcBBoxes=False, recalcTimestamp=False) as candidate_font:
+            candidate_set = candidate_font.getGlyphSet()
+            for name, reference_signature in reference_signatures.items():
+                candidate_signature = _glyph_topology(candidate_set, name)
+                difference = _first_topology_difference(
+                    reference_signature, candidate_signature
+                )
+                if difference is None:
+                    continue
+                index, reference_operator, candidate_operator = difference
+                codepoint = codepoint_by_name.get(name)
+                label = f"U+{codepoint:05X}" if codepoint is not None else name
+                raise ValueError(
+                    "CFF2 native-master topology mismatch: "
+                    f"{label} ({name}), Regular vs {style}, command index {index}: "
+                    f"Regular={reference_operator}, {style}={candidate_operator}; "
+                    "FontForge Change Weight did not produce compatible outlines"
+                )
+
+
 def build_variable_font(master_paths, target, family="Sealie"):
     """Build a CFF2 variable OTF from five compatible CFF1 OTF masters."""
     master_paths = [Path(path).resolve() for path in master_paths]
@@ -307,6 +363,11 @@ def build_variable_font(master_paths, target, family="Sealie"):
                     continue
                 if master["hmtx"][name][0] != FONT_UNITS_PER_EM:
                     raise ValueError(f"Unexpected advance width in {style}: {name}")
+
+    try:
+        validate_cff_master_topology(master_paths, expected_cmap, expected_order)
+    except Exception as exc:
+        raise ValueError(f"CFF2 native-master topology validation failed: {exc}") from exc
 
     document = DesignSpaceDocument()
     axis = AxisDescriptor()

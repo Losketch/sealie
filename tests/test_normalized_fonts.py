@@ -30,10 +30,15 @@ class NormalizedFonts(unittest.TestCase):
             first = build(fixture, folder / "a", cache, chunk_size=3, workers=2)
             second = build(fixture, folder / "b", cache, chunk_size=3, workers=2)
             self.assertEqual(first["glyph_count"], 7)
-            self.assertEqual(first["backend"], "FontForge circular stroke expansion")
+            self.assertEqual(first["backend"], "FontForge circular stroke + native Change Weight")
             self.assertTrue(first["fontforge_version"])
+            self.assertEqual(first["weight_derivation"]["method"], "FontForge glyph.changeWeight")
+            self.assertEqual(first["weight_derivation"]["deltas"], {
+                "Light": -6.5, "Regular": 0.0, "Medium": 6.5,
+                "SemiBold": 13.0, "Bold": 19.5,
+            })
             self.assertEqual(first["outline_format"], "CFF (static OTF) / CFF2 (variable OTF)")
-            self.assertEqual(first["topology_policy"], "fail-fast; no alternate stroke backend")
+            self.assertEqual(first["topology_policy"], "native FontForge output only; no post-hoc topology normalization; fail-fast")
             self.assertEqual(
                 {record["name"]: record["sha256"] for record in first["files"]},
                 {record["name"]: record["sha256"] for record in second["files"]},
