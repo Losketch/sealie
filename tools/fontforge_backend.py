@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build CFF OTF masters from one Regular outline using FontForge Change Weight."""
+"""FontForge-native centerline expansion; run with ``fontforge -script``."""
 
 import argparse
 import json
@@ -16,15 +16,6 @@ STROKE_SIMPLIFY = False
 GENERATION_FLAGS = ("opentype", "round", "dummy-dsig", "apple")
 FONT_UNITS_PER_EM = 1024
 
-BASE_STYLE = "Regular"
-BASE_WEIGHT = 400
-BASE_STROKE_WIDTH = 30.0
-CHANGE_WEIGHT_TYPE = "CJK"
-CHANGE_WEIGHT_COUNTER_TYPE = "squish"
-CHANGE_WEIGHT_REMOVE_OVERLAP = 0
-RESERVED_GLYPHS = frozenset((".notdef", ".null", "nonmarkingreturn"))
-EXPECTED_STYLES = ("Light", "Regular", "Medium", "SemiBold", "Bold")
-EXPECTED_WEIGHTS = (300, 400, 500, 600, 700)
 
 
 def stroked_path(stroke, width):
@@ -65,10 +56,10 @@ def stroked_path(stroke, width):
 
 
 def set_glyph_outline(glyph, strokes, width):
-    """Stroke each source path independently and retain every output contour.
+    """Stroke source paths independently and retain every generated contour.
 
-    This operation is performed only once, at the Regular base width. All
-    other masters are derived from the saved Regular SFD by glyph.changeWeight.
+    Remove Overlap is deliberately disabled: the build keeps authored strokes
+    independent and performs no Boolean union or post-hoc topology repair.
     """
     outline = fontforge.layer(False)
     for stroke in strokes:
@@ -144,157 +135,37 @@ def configure_font(family, style, weight, units_per_em, ascent, descent):
     return font
 
 
-def set_font_style(font, family, style, weight):
-    """Update names and OS/2 weight on a reopened copy of the Regular SFD."""
-    font.familyname = family
-    font.fontname = f"{_postscript_family(family)}-{style}"
-    font.fullname = f"{family} {style}"
-    font.os2_weight = int(weight)
-
-
-def weight_delta(master, base_master):
-    """Return the requested stem-width change relative to the Regular base."""
-    return round(
-        float(master["stroke_width"]) - float(base_master["stroke_width"]),
-        6,
-    )
-
-
-def apply_native_change_weight(font, master, base_master):
-    """Apply FontForge's own Change Weight to every mapped glyph in one SFD.
-
-    There is deliberately no post-hoc point insertion, curve splitting,
-    re-fitting, contour reordering, or anchor alignment in this pipeline.
-    """
-    delta = weight_delta(master, base_master)
-    if delta == 0:
-        return delta
-
-    for glyph in font.glyphs():
-        glyph_name = getattr(glyph, "glyphname", "")
-        if glyph_name in RESERVED_GLYPHS:
-            continue
-        try:
-            glyph.changeWeight(
-                delta,
-                CHANGE_WEIGHT_TYPE,
-                0,
-                0,
-                CHANGE_WEIGHT_COUNTER_TYPE,
-                CHANGE_WEIGHT_REMOVE_OVERLAP,
-            )
-        except Exception as exc:
-            codepoint = getattr(glyph, "unicode", -1)
-            label = f"U+{codepoint:04X}" if codepoint >= 0 else glyph_name
-            raise RuntimeError(
-                f"FontForge Change Weight failed for {label} ({master['style']}, "
-                f"delta={delta:+g}): {exc}"
-            ) from exc
-        # CJK Change Weight should preserve the advance, but make the project
-        # invariant explicit rather than relying on that side effect.
-        glyph.width = FONT_UNITS_PER_EM
-    return delta
-
-
-def _generate(font, output, style):
-    try:
-        font.generate(str(output), flags=GENERATION_FLAGS)
-    finally:
-        font.close()
-    if not output.is_file() or output.stat().st_size == 0:
-        raise RuntimeError(f"FontForge did not generate {style}: {output}")
-    return output
-
-
-def validate_masters(masters):
-    styles = tuple(master["style"] for master in masters)
-    weights = tuple(int(master["weight"]) for master in masters)
-    if styles != EXPECTED_STYLES or weights != EXPECTED_WEIGHTS:
-        raise ValueError(
-            "Expected Light/Regular/Medium/SemiBold/Bold masters at "
-            "300/400/500/600/700"
-        )
-    base = next(master for master in masters if master["style"] == BASE_STYLE)
-    if int(base["weight"]) != BASE_WEIGHT:
-        raise ValueError("Regular base master must have weight 400")
-    if abs(float(base["stroke_width"]) - BASE_STROKE_WIDTH) > 1e-6:
-        raise ValueError(
-            f"Regular base stroke width must be {BASE_STROKE_WIDTH:g}"
-        )
-    return base
-
-
-def build_masters(payload, output_dir):
-    masters = payload["masters"]
-    base_master = validate_masters(masters)
-    output_dir = Path(output_dir)
-    base_sfd = output_dir / ".sealie-regular-base.sfd"
-
-    base_font = configure_font(
+def build_master(payload, master, output_dir):
+    """Build one static CFF OTF directly from the canonical centerlines."""
+    font = configure_font(
         payload["family"],
-        BASE_STYLE,
-        BASE_WEIGHT,
+        master["style"],
+        master["weight"],
         payload["units_per_em"],
         payload["ascent"],
         payload["descent"],
     )
-    make_notdef(base_font)
-    for source in payload["glyphs"]:
-        glyph = base_font.createChar(int(source["codepoint"]), source["name"])
-        set_glyph_outline(glyph, source["strokes"], base_master["stroke_width"])
-
-    # Save the cubic Regular SFD once. Every non-Regular master is reopened
-    # from this exact file, so no weight is derived cumulatively from another.
     try:
-        base_font.save(str(base_sfd))
-        regular_path = output_dir / f"{BASE_STYLE}.otf"
-        regular_path = _generate(base_font, regular_path, BASE_STYLE)
-    except Exception:
-        try:
-            base_font.close()
-        except Exception:
-            pass
-        raise
+        make_notdef(font)
+        for source in payload["glyphs"]:
+            glyph = font.createChar(int(source["codepoint"]), source["name"])
+            set_glyph_outline(glyph, source["strokes"], master["stroke_width"])
 
-    outputs = []
-    deltas = {}
-    for master in masters:
-        style = master["style"]
-        output = output_dir / f"{style}.otf"
-        if style == BASE_STYLE:
-            outputs.append(regular_path)
-            deltas[style] = 0.0
-            continue
+        output = Path(output_dir) / f"{master['style']}.otf"
+        font.generate(str(output), flags=GENERATION_FLAGS)
+    finally:
+        font.close()
 
-        derived_font = fontforge.open(str(base_sfd))
-        try:
-            set_font_style(
-                derived_font,
-                payload["family"],
-                style,
-                master["weight"],
-            )
-            delta = apply_native_change_weight(derived_font, master, base_master)
-            derived_font.generate(str(output), flags=GENERATION_FLAGS)
-        except Exception:
-            try:
-                derived_font.close()
-            except Exception:
-                pass
-            raise
-        else:
-            derived_font.close()
+    if not output.is_file() or output.stat().st_size == 0:
+        raise RuntimeError(f"FontForge did not generate {output}")
+    return output
 
-        if not output.is_file() or output.stat().st_size == 0:
-            raise RuntimeError(f"FontForge did not generate {style}: {output}")
-        outputs.append(output)
-        deltas[style] = delta
 
-    # The SFD is an intermediate source. Keep it only when a build fails so it
-    # remains available for diagnosing a FontForge Change Weight problem.
-    if base_sfd.exists():
-        base_sfd.unlink()
-    return outputs, deltas, float(base_master["stroke_width"])
+def build_masters(payload, output_dir):
+    """Build every weight independently from the same centerline source."""
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    return [build_master(payload, master, output_dir) for master in payload["masters"]]
 
 
 def main():
@@ -308,23 +179,11 @@ def main():
         raise ValueError("Unsupported FontForge input schema")
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
-    outputs, deltas, base_stroke_width = build_masters(payload, args.output_dir)
+    outputs = build_masters(payload, args.output_dir)
     report = {
-        "schema_version": 3,
-        "backend": "FontForge circular stroke + native glyph.changeWeight",
+        "schema_version": 2,
+        "backend": "FontForge circular stroke expansion",
         "fontforge_version": str(fontforge.version()),
-        "base_master": {
-            "style": BASE_STYLE,
-            "weight": BASE_WEIGHT,
-            "stroke_width": base_stroke_width,
-        },
-        "weight_derivation": {
-            "method": "glyph.changeWeight",
-            "type": CHANGE_WEIGHT_TYPE,
-            "counter_type": CHANGE_WEIGHT_COUNTER_TYPE,
-            "removeoverlap": bool(CHANGE_WEIGHT_REMOVE_OVERLAP),
-            "deltas": deltas,
-        },
         "stroke": {
             "nib": "circular",
             "cap": STROKE_CAP,
@@ -340,7 +199,8 @@ def main():
         "outline_format": "CFF cubic OTF",
         "outline_layer": "Foreground",
         "outline_layer_index": 1,
-        "topology_normalization": "disabled; native FontForge output only",
+        "master_generation": "independent native Stroke from centerlines",
+        "topology_policy": "native FontForge output only; no post-hoc topology normalization; fail-fast",
         "outputs": [path.name for path in outputs],
     }
     (args.output_dir / "fontforge-report.json").write_text(

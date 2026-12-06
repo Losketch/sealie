@@ -30,12 +30,20 @@ class NormalizedFonts(unittest.TestCase):
             first = build(fixture, folder / "a", cache, chunk_size=3, workers=2)
             second = build(fixture, folder / "b", cache, chunk_size=3, workers=2)
             self.assertEqual(first["glyph_count"], 7)
-            self.assertEqual(first["backend"], "FontForge circular stroke + native Change Weight")
+            self.assertEqual(first["backend"], "FontForge circular stroke expansion")
             self.assertTrue(first["fontforge_version"])
-            self.assertEqual(first["weight_derivation"]["method"], "FontForge glyph.changeWeight")
-            self.assertEqual(first["weight_derivation"]["deltas"], {
-                "Light": -6.5, "Regular": 0.0, "Medium": 6.5,
-                "SemiBold": 13.0, "Bold": 19.5,
+            self.assertEqual(first["stroke"], {
+                "nib": "circular",
+                "cap": "round",
+                "join": "round",
+                "accuracy": 0.05,
+                "extrema": False,
+                "simplify": False,
+                "removeoverlap": "none",
+            })
+            self.assertEqual(first["pen_widths"], {
+                "300": 23.5, "400": 30.0, "500": 36.5,
+                "600": 43.0, "700": 49.5,
             })
             self.assertEqual(first["outline_format"], "CFF (static OTF) / CFF2 (variable OTF)")
             self.assertEqual(first["topology_policy"], "native FontForge output only; no post-hoc topology normalization; fail-fast")

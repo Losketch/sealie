@@ -31,19 +31,7 @@ from svg_font import atomic, digest, read_svg
 
 LEGACY_TTF_OUTPUTS = tuple(f"{style}.ttf" for style in STYLES) + ("Variable.ttf",)
 
-WEIGHT_DERIVATION = {
-    "method": "FontForge glyph.changeWeight",
-    "base_style": "Regular",
-    "base_stroke_width": WIDTHS[1],
-    "type": "CJK",
-    "counter_type": "squish",
-    "removeoverlap": False,
-    "deltas": {
-        style: round(width - WIDTHS[1], 6)
-        for style, width in zip(STYLES, WIDTHS)
-    },
-    "topology_normalization": "disabled",
-}
+
 
 
 def remove_legacy_ttf_outputs(directory):
@@ -124,9 +112,7 @@ def build_chunk(rows, svg_dir, folder, family, fontforge_executable, ff_version)
         "cff_builder": digest(cff_script),
         "fonttools": fontTools.__version__,
         "outline_format": "CFF static OTF / CFF2 variable OTF",
-        "weight_derivation": WEIGHT_DERIVATION,
         "stroke": {
-            "base_width": WIDTHS[1],
             "nib": "circular",
             "cap": "round",
             "join": "round",
@@ -179,9 +165,8 @@ def build_chunk(rows, svg_dir, folder, family, fontforge_executable, ff_version)
         "identity": identity,
         "glyph_count": len(rows),
         "fontforge_version": ff_version,
-        "backend": "FontForge circular stroke + native Change Weight",
+        "backend": "FontForge circular stroke expansion",
         "outline_format": "CFF (static OTF) / CFF2 (variable OTF)",
-        "weight_derivation": WEIGHT_DERIVATION,
         "topology_policy": "native FontForge output only; no post-hoc topology normalization; fail-fast",
         "units_per_em": FONT_UNITS_PER_EM,
         "advance": FONT_UNITS_PER_EM,
@@ -298,11 +283,9 @@ def build(
         "advance": FONT_UNITS_PER_EM,
         "svg_manifest_sha256": digest(svg_dir / "manifest.json"),
         "fontforge_version": ff_version,
-        "backend": "FontForge circular stroke + native Change Weight",
+        "backend": "FontForge circular stroke expansion",
         "outline_format": "CFF (static OTF) / CFF2 (variable OTF)",
-        "weight_derivation": WEIGHT_DERIVATION,
         "stroke": {
-            "base_width": WIDTHS[1],
             "nib": "circular",
             "cap": "round",
             "join": "round",
