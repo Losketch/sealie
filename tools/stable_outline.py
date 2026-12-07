@@ -2,10 +2,9 @@
 
 Regular strokes retain the affine Hermite-offset fast path and its shared
 subdivision plan.  If that path becomes singular or self-intersecting at the
-maximum width, open strokes switch to offset chains with nonzero-winding
-self-intersection resolution; closed strokes switch to a union of per-span
-capsule polygons so inner holes disappear correctly at the medial axis.  This
-prevents an invalid parallel offset from aborting a valid brush sweep.
+maximum width, fallback strokes use a union of per-span capsule polygons.  This
+models the round-brush sweep directly and avoids artifacts from filling a folded
+parallel-offset chain at cusps and tight turns.
 
 Only spans belonging to one authored stroke are unioned.  Separate source
 strokes remain separate contours.
@@ -399,6 +398,102 @@ def _arrangement_probe_epsilon(radius: float, fragment_length: float) -> float:
     return max(1e-9, min(1e-4, radius * 1e-6, fragment_length * 1e-4))
 
 
+def _stitch_near_open_vertices(
+    directed: list[tuple[Point, Point]], radius: float,
+) -> list[tuple[Point, Point]]:
+    """Join uniquely matched dangling endpoints caused by sub-tolerance slivers.
+
+    A planar fill boundary is a collection of closed loops.  Near-tangent
+    intersections can nevertheless leave one incoming and one outgoing edge
+    at coordinates that differ slightly more than ``_SNAP``: the intervening
+    fragment has equal fill state on both sides and is correctly omitted, but
+    its two endpoint keys then fail to meet.  Only degree-unbalanced vertices
+    are considered, and only a unique reciprocal match inside a tiny geometric
+    tolerance is stitched.  Larger or ambiguous gaps remain hard errors.
+    """
+    if not directed:
+        return directed
+
+    def key(point: Point) -> tuple[int, int]:
+        return round(point[0] / _SNAP), round(point[1] / _SNAP)
+
+    node_points: dict[tuple[int, int], list[Point]] = defaultdict(list)
+    incoming: dict[tuple[int, int], int] = defaultdict(int)
+    outgoing: dict[tuple[int, int], int] = defaultdict(int)
+    for start, end in directed:
+        start_key, end_key = key(start), key(end)
+        node_points[start_key].append(start)
+        node_points[end_key].append(end)
+        outgoing[start_key] += 1
+        incoming[end_key] += 1
+
+    centers = {
+        vertex_key: (
+            sum(point[0] for point in points) / len(points),
+            sum(point[1] for point in points) / len(points),
+        )
+        for vertex_key, points in node_points.items()
+    }
+    ends = {
+        vertex_key: incoming[vertex_key] - outgoing[vertex_key]
+        for vertex_key in node_points
+        if incoming[vertex_key] > outgoing[vertex_key]
+    }
+    starts = {
+        vertex_key: outgoing[vertex_key] - incoming[vertex_key]
+        for vertex_key in node_points
+        if outgoing[vertex_key] > incoming[vertex_key]
+    }
+    if not ends or not starts:
+        return directed
+
+    # Keep the endpoint correction far below the 0.05-unit centerline tolerance.
+    stitch_tolerance = min(2.5e-3, max(4.0 * _SNAP, radius * 1e-4))
+
+    def unique_nearest(source_key, candidates):
+        ranked = sorted(
+            (distance(centers[source_key], centers[candidate]), candidate)
+            for candidate in candidates if candidate != source_key
+        )
+        if not ranked or ranked[0][0] > stitch_tolerance:
+            return None
+        if (len(ranked) > 1
+                and ranked[1][0] - ranked[0][0] <= max(2.0 * _SNAP, stitch_tolerance * 1e-3)):
+            return None
+        return ranked[0][1]
+
+    nearest_start = {
+        end_key: unique_nearest(
+            end_key, [key for key, count in starts.items() if count == end_count]
+        )
+        for end_key, end_count in ends.items()
+    }
+    nearest_end = {
+        start_key: unique_nearest(
+            start_key, [key for key, count in ends.items() if count == start_count]
+        )
+        for start_key, start_count in starts.items()
+    }
+    replacements: dict[tuple[int, int], Point] = {}
+    for end_key, start_key in nearest_start.items():
+        if start_key is None or nearest_end.get(start_key) != end_key:
+            continue
+        midpoint = mul(add(centers[end_key], centers[start_key]), 0.5)
+        replacements[end_key] = midpoint
+        replacements[start_key] = midpoint
+
+    if not replacements:
+        return directed
+
+    stitched = []
+    for start, end in directed:
+        start = replacements.get(key(start), start)
+        end = replacements.get(key(end), end)
+        if key(start) != key(end):
+            stitched.append((start, end))
+    return stitched
+
+
 def _point_in_polygon(point: Point, polygon: list[Point]) -> bool:
     x, y = point
     winding = 0
@@ -443,12 +538,14 @@ def _polygon_union_boundaries(polygons: list[list[Point]], radius: float) -> lis
                     edge_grid[(x, y)].add(edge_id)
 
     # Split every polygon edge at crossings with edges from other capsules.
+    edge_candidates: list[set[int]] = []
     for edge_id, edge in enumerate(edges):
         candidates: set[int] = set()
         xs, ys = _cell_range(edge["bounds"], cell_size)
         for x in xs:
             for y in ys:
                 candidates.update(edge_grid[(x, y)])
+        edge_candidates.append(candidates)
         for other_id in candidates:
             if other_id <= edge_id:
                 continue
@@ -496,6 +593,19 @@ def _polygon_union_boundaries(polygons: list[list[Point]], radius: float) -> lis
             # A fixed probe can jump across a very narrow feature near an offset cusp.
             probe_epsilon = _arrangement_probe_epsilon(radius, length)
             midpoint = mul(add(p0, p1), 0.5)
+            clearance = math.inf
+            for other_id in edge_candidates[edge_id]:
+                if other_id == edge_id:
+                    continue
+                other = edges[other_id]
+                clearance = min(
+                    clearance,
+                    _point_segment_distance(midpoint, other["a"], other["b"]),
+                )
+            if math.isfinite(clearance):
+                probe_epsilon = min(
+                    probe_epsilon, max(1e-12, clearance * 0.25)
+                )
             normal = (-piece[1] / length, piece[0] / length)
             left_inside = inside_union(add(midpoint, mul(normal, probe_epsilon)))
             right_inside = inside_union(sub(midpoint, mul(normal, probe_epsilon)))
@@ -511,6 +621,7 @@ def _polygon_union_boundaries(polygons: list[list[Point]], radius: float) -> lis
             boundary_edges[(start_key, end_key)] = (start, end)
 
     directed = list(boundary_edges.values())
+    directed = _stitch_near_open_vertices(directed, radius)
     if not directed:
         raise ValueError("sweep union produced no visible boundary")
     outgoing: dict[tuple[int, int], list[int]] = defaultdict(list)
@@ -907,6 +1018,7 @@ def _filled_boundaries(paths: list[list[Point]], radius: float) -> list[list[Poi
                 boundary_edges[(start_key, end_key)] = (start, end)
 
     directed = list(boundary_edges.values())
+    directed = _stitch_near_open_vertices(directed, radius)
     if not directed:
         raise ValueError("offset fill produced no visible boundary")
     outgoing: dict[tuple[int, int], list[int]] = defaultdict(list)
@@ -969,15 +1081,15 @@ def _sweep_polygons(points: tuple[Point, ...], radius: float, arc_steps: int, cl
 
 
 def _extract_loops(points: tuple[Point, ...], radius: float, arc_steps: int, closed: bool):
-    if closed:
-        # Closed paths need an explicit disk-sweep union so an inner contour
-        # disappears when the brush reaches the loop's medial axis.
-        polygons = _sweep_polygons(points, radius, arc_steps, True)
-        if not polygons:
-            raise ValueError("centerline sweep has no nonzero spans")
-        return _polygon_union_boundaries(polygons, radius)
-    outline = _open_outline_path(points, radius, arc_steps)
-    return _filled_boundaries([outline], radius)
+    # Use the same geometric construction for open and closed fallback strokes.
+    # Filling a folded open-offset chain can create tiny nonzero-winding loops
+    # near cusps even when the true round-brush sweep is simply connected.
+    # A union of per-span capsules represents the swept disks directly; open
+    # paths get round end caps from their first and last segment capsules.
+    polygons = _sweep_polygons(points, radius, arc_steps, closed)
+    if not polygons:
+        raise ValueError("centerline sweep has no nonzero spans")
+    return _polygon_union_boundaries(polygons, radius)
 
 
 def _loop_slots(loops: list[list[Point]]):
