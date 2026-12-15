@@ -11,13 +11,13 @@ import shutil
 import subprocess
 import tempfile
 
-from native_contour.build_regular import (STEM, sha, read_json, write_json, need,
+from native_contour.build_regular import (PROFILES, profile, stem, sha, read_json, write_json, need,
                                           source_codepoints, evaluate, font_identity)
 from fontTools.ttLib import TTFont
 
 ROOT = Path(__file__).resolve().parent.parent
 ORIGINAL = [f'{s}.ttf' for s in ('Light','Regular','Medium','SemiBold','Bold','Variable')] + ['Regular.woff','Variable.woff']
-NATIVE = [STEM+'.ttf',STEM+'.woff']
+NATIVE = [stem(w)+ext for w in PROFILES for ext in ('.ttf','.woff')]
 
 
 def verify(path, row):
@@ -50,7 +50,11 @@ def stage(normalized, native, output, tag, reason=None, source_root=ROOT):
     need(prov['source_svg_manifest_sha256']==original['svg_manifest_sha256']==m['source_svg_manifest_sha256']==source_hash, 'Source SVG identity mismatch')
     need(prov['build_manifest_sha256']==sha(original_manifest), 'Normalized build manifest mismatch')
     need(original['glyph_count']==m['glyph_count']==len(cps), 'Wrong glyph count')
-    need(m['weight']==400 and m['pen_width']==30, 'Unexpected Native Contour profile')
+    need(m.get('schema_version')==2, 'Expected five-weight Native manifest schema 2')
+    profiles = m['profiles']
+    need([p['weight'] for p in profiles]==list(PROFILES), 'Expected all five Native weight profiles in order')
+    for p in profiles:
+        need((p['style'],p['pen_width'])==profile(p['weight']), 'Unexpected Native Contour profile')
     # Original artifact uploads only the release fonts and variable WOFFs, not every optional file.
     old_rows={r['name']:r for r in original['files']}
     need(len(old_rows)==len(original['files']), 'Duplicate normalized asset entry')
@@ -58,17 +62,26 @@ def stage(normalized, native, output, tag, reason=None, source_root=ROOT):
     new_rows=verified_rows(native,m['files'])
     need(set(new_rows)==set(NATIVE), 'Unexpected native font set')
     report_rows=verified_rows(native,m['reports'])
-    for n in ('svg/manifest.json','svg/preprocess-report.json',STEM+'.ttf.audit.csv',STEM+'.ttf.audit.csv.json',STEM+'.ttf.fill.csv',STEM+'.ttf.fill.csv.json'):
+    for n in ('svg/manifest.json','svg/preprocess-report.json'):
         need(n in report_rows, f'Missing native evidence: {n}')
     need(m['derived_svg_manifest_sha256']==report_rows['svg/manifest.json']['sha256'], 'Derived manifest identity mismatch')
     need(read_json(native/'svg/preprocess-report.json')['source_manifest_sha256']==source_hash,'Native preprocess provenance mismatch')
-    quality=evaluate(native/(STEM+'.ttf.audit.csv'),native/(STEM+'.ttf.fill.csv'),cps,native/'svg/manifest.json')
-    need(quality==m['quality'] and quality['status']!='blocked','Native quality gate failed')
-    if quality['status']=='needs-review':
+    needs_review=False
+    for p in profiles:
+        weight=p['weight']; prefix=stem(weight)+'.ttf'
+        for ext in ('.timings.csv','.audit.csv','.audit.csv.json','.fill.csv','.fill.csv.json'):
+            need(prefix+ext in report_rows, f'Missing native evidence: {prefix+ext}')
+        quality=evaluate(native/(prefix+'.audit.csv'),native/(prefix+'.fill.csv'),cps,native/'svg/manifest.json',weight)
+        need(quality==p['quality'] and quality['status']!='blocked',f'Native quality gate failed: {weight}')
+        needs_review |= quality['status']=='needs-review'
+        with TTFont(native/prefix) as ttf, TTFont(native/(stem(weight)+'.woff')) as woff:
+            for font in (ttf,woff): font_identity(font,cps,weight)
+            for table in ('glyf','loca','hmtx','cmap','hhea','OS/2','name'):
+                need(ttf.getTableData(table)==woff.getTableData(table),f'Native WOFF mismatch: {weight} {table}')
+    need(m['status']==('needs-review' if needs_review else 'passed'), 'Native aggregate quality mismatch')
+    if needs_review:
         need(reason and reason.strip(), 'Review flagged glyphs, then supply --accept-native-review with a specific reason')
-    for n in NATIVE:
-        with TTFont(native/n) as f: font_identity(f,cps)
-    # Preserve existing release names; native Regular is a separate family and asset.
+    # Preserve original release names; the five native static weights are separate assets.
     assets={f'Sealie-{n}':normalized/n for n in ORIGINAL}
     assets.update({n:native/n for n in NATIVE})
     output.parent.mkdir(parents=True,exist_ok=True)
@@ -79,7 +92,7 @@ def stage(normalized, native, output, tag, reason=None, source_root=ROOT):
             license_path.write_bytes(subprocess.check_output(['git','show',f'{commit}:{n}'],cwd=source_root))
             assets[n]=license_path
         evidence=root/'Sealie-NativeContour-build.json'
-        write_json(evidence,{**m,'release_review':{'status':'accepted' if quality['status']=='needs-review' else 'not-required',
+        write_json(evidence,{**m,'release_review':{'status':'accepted' if needs_review else 'not-required',
                                                    'reason':reason or '', 'source_commit':commit, 'release_tag':tag,
                                                    'native_manifest_sha256':sha(native/'native-build-manifest.json')}})
         assets[evidence.name]=evidence

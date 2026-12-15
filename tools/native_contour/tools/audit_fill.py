@@ -23,6 +23,9 @@ from sealie_bounds import (UPM, ASCENT, SVG_BASELINE, GROUP, codepoint, parse_pa
                            selected_sources, read_reference)
 
 
+from weight_profiles import PROFILES, profile
+
+
 class CairoPen(BasePen):
     def __init__(self, glyphset, ctx):
         super().__init__(glyphset)
@@ -60,7 +63,7 @@ def mask(surf):
         surf.get_height(), surf.get_stride())[:, :surf.get_width()].copy() > 127
 
 
-def compare(svg_data, gs, name, reference, scale=1, margin=3):
+def compare(svg_data, gs, name, reference, scale=1, margin=3, stroke_width=30.0):
     pen = BoundsPen(gs)
     gs[name].draw(pen)
     if pen.bounds is None or not all(math.isfinite(v) for v in pen.bounds):
@@ -73,7 +76,7 @@ def compare(svg_data, gs, name, reference, scale=1, margin=3):
     if w*h > 25_000_000:
         raise ValueError('Raster extent too large; run bounds audit first')
     surface, ctx = canvas(bounds, scale)
-    ctx.set_line_width(float(GROUP['stroke-width']))
+    ctx.set_line_width(stroke_width)
     ctx.set_line_cap(cairo.LINE_CAP_ROUND)
     ctx.set_line_join(cairo.LINE_JOIN_ROUND)
     for node in ET.fromstring(svg_data)[0]:
@@ -114,6 +117,7 @@ def main():
     p.add_argument('font', type=Path)
     p.add_argument('--limit', type=int, default=0)
     p.add_argument('--codepoint', type=codepoint, action='append', default=[])
+    p.add_argument('--weight',type=int,choices=tuple(PROFILES),help='Defaults to font OS/2 weight class')
     p.add_argument('--scale', type=int, choices=(1,2,3,4), default=1)
     p.add_argument('--margin', type=float, default=3.0)
     p.add_argument('--min-deep-area', type=float, default=4.0,
@@ -133,16 +137,20 @@ def main():
     with TTFont(a.font) as font, report.open('w', newline='', encoding='utf-8-sig') as fp:
         if font['head'].unitsPerEm != UPM or 'glyf' not in font:
             p.error('Expected static TrueType font with 1024 UPM')
+        weight=font['OS/2'].usWeightClass if a.weight is None else a.weight
+        if 'fvar' in font or weight not in PROFILES or font['OS/2'].usWeightClass != weight:
+            p.error('Expected matching static weight profile')
+        width=profile(weight)[1]
         cmap, gs = font.getBestCmap() or {}, font.getGlyphSet()
         wr = csv.DictWriter(fp, fieldnames=fields); wr.writeheader()
         for i, (cp, path, manifest) in enumerate(sources, 1):
             row = dict(glyph=f'U+{cp:05X}', file=path.name, glyph_name=cmap.get(cp), status='OK')
             try:
-                ref, digest = read_reference(cp, path, manifest)
+                ref, digest = read_reference(cp, path, manifest,width)
                 row['svg_sha256'] = digest
                 if cp not in cmap:
                     raise ValueError('Missing cmap entry')
-                row.update(compare(path.read_bytes(), gs, cmap[cp], ref, a.scale, a.margin))
+                row.update(compare(path.read_bytes(), gs, cmap[cp], ref, a.scale, a.margin,width))
                 if row['deep_extra_area'] + row['deep_missing_area'] >= a.min_deep_area:
                     row['status'] = 'CHECK'
             except Exception as e:
@@ -153,7 +161,7 @@ def main():
             wr.writerow(row)
             if i % 100 == 0 or i == len(sources):
                 fp.flush(); print(f'{i}/{len(sources)}; flagged={len(flagged)}', flush=True)
-    summary = dict(font=str(a.font), scale=a.scale, margin=a.margin, min_deep_area=a.min_deep_area,
+    summary = dict(font=str(a.font), weight=weight, pen_width=width, scale=a.scale, margin=a.margin, min_deep_area=a.min_deep_area,
                    scope='raster fill screening, not exact topology proof', checked=len(sources),
                    flagged=flagged, passed=not flagged)
     Path(str(report)+'.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')

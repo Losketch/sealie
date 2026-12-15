@@ -14,6 +14,7 @@ class Stroke:
     id: str
     points: tuple
     closed: bool
+    width: float = WIDTH
 
     @property
     def drawable(self):
@@ -21,18 +22,18 @@ class Stroke:
 
     @property
     def expected(self):
-        r = WIDTH / 2
+        r = self.width / 2
         xs, ys = zip(*self.points)
         return (min(xs)-r, min(ys)+OFFSET-r, max(xs)+r, max(ys)+OFFSET+r)
 
 
-def parse_strokes(data, cp):
+def parse_strokes(data, cp, stroke_width=WIDTH):
     # Validate the exact schema/transform/style before interpreting coordinates.
-    expected = source_bounds(data, cp)
+    expected = source_bounds(data, cp, stroke_width)
     strokes = []
     for node in ET.fromstring(data)[0]:
         pts, _, closed = parse_path(node.get('d'))
-        strokes.append(Stroke(node.get('id'), tuple(pts), closed))
+        strokes.append(Stroke(node.get('id'), tuple(pts), closed, stroke_width))
     return tuple(strokes), expected
 
 
@@ -53,7 +54,7 @@ def stroke_layer(ff, stroke, *, accuracy=1., simplify=True, extrema=False, remov
     else:
         c.closed = False
     layer += c
-    layer.stroke('circular', WIDTH, cap='round', join='round', accuracy=accuracy,
+    layer.stroke('circular', stroke.width, cap='round', join='round', accuracy=accuracy,
                  extrema=extrema, simplify=simplify, removeoverlap=removeoverlap)
     return layer
 

@@ -19,7 +19,9 @@ from sealie_bounds import (UPM, ASCENT, DESCENT, ADVANCE, codepoint,
 
 from native_stroke import parse_strokes, build_layer
 
-VERSION = '1.3.1'
+from weight_profiles import PROFILES, profile
+
+VERSION = '1.4.0'
 
 
 def import_modes(accuracy=1.0, retry=True, simplify=True):
@@ -75,14 +77,17 @@ def stroke_adaptive(ff, glyph, strokes, expected, *, accuracy=1., tolerance=2., 
     raise exc
 
 
-def configure_font(font, name):
+def configure_font(font, name, weight=400):
+    style, _ = profile(weight)
     font.encoding = 'UnicodeFull'
     font.em = UPM
     font.ascent = ASCENT
     font.descent = DESCENT
-    font.familyname = name
-    font.fullname = name+' Regular'
-    font.fontname = ''.join(c for c in name if c.isascii() and c.isalnum()) + '-Regular'
+    font.familyname = name if weight in (400,700) else name+' '+style
+    font.fullname = name+' '+style
+    font.fontname = ''.join(c for c in name if c.isascii() and c.isalnum()) + '-'+style
+    font.weight = style
+    font.os2_weight = weight
     font.version = '1.0'
     # Match the current diagnostic coordinate profile, not the older L2 metrics.
     for field in ('hhea_ascent_add','hhea_descent_add','os2_typoascent_add','os2_typodescent_add',
@@ -97,7 +102,7 @@ def configure_font(font, name):
 FIELDS = ['glyph','file','size_bytes','create_s','import_s','width_s','total_s','import_mode','accuracy',
           'simplify','attempt_count','removeoverlap','extrema','source_strokes','contours','points','bounds_error','outward_error','inward_error',
           'expected_xmin','expected_ymin','expected_xmax','expected_ymax','xmin','ymin','xmax','ymax',
-          'svg_sha256','status','error','attempts_json']
+          'svg_sha256','weight','pen_width','status','error','attempts_json']
 
 
 def build(args):
@@ -110,7 +115,7 @@ def build(args):
         digest = sha(data)
         if row is not None and row.get('svg_sha256') != digest:
             raise ValueError(f'SVG manifest hash mismatch: {p.name}')
-        strokes, expected = parse_strokes(data, cp)
+        strokes, expected = parse_strokes(data, cp, profile(args.weight)[1])
         refs.append((cp,p,expected,digest,strokes))
     if not refs:
         raise ValueError('No selected SVGs')
@@ -129,13 +134,13 @@ def build(args):
     failed = []
     print(f'SVG directory: {args.svg_dir.resolve()}\nFound {available} SVG files\n本次处理: {len(refs)} / {available}', flush=True)
     try:
-        configure_font(font,args.font_name)
+        configure_font(font,args.font_name,args.weight)
         with report.open('w',encoding='utf-8-sig',newline='') as f:
             writer = csv.DictWriter(f,fieldnames=FIELDS)
             writer.writeheader()
             for index,(cp,path,expected,digest,strokes) in enumerate(refs,1):
                 row = {'glyph': f'U+{cp:05X}', 'file':path.name,'size_bytes':path.stat().st_size,
-                       'svg_sha256':digest, 'source_strokes':len(strokes), **dict(zip(('expected_xmin','expected_ymin','expected_xmax','expected_ymax'),expected))}
+                       'svg_sha256':digest, 'weight':args.weight, 'pen_width':profile(args.weight)[1], 'source_strokes':len(strokes), **dict(zip(('expected_xmin','expected_ymin','expected_xmax','expected_ymax'),expected))}
                 t0 = time.perf_counter()
                 glyph = None
                 try:
@@ -208,6 +213,7 @@ def main():
     parser.add_argument('output_ttf',nargs='?',type=Path,default=Path('you.ttf'))
     parser.add_argument('--limit',type=int,default=0)
     parser.add_argument('--codepoint',action='append',type=codepoint,default=[],help='repeat for targeted tests (U+3D1BE)')
+    parser.add_argument('--weight',type=int,choices=tuple(PROFILES),default=400)
     parser.add_argument('--accuracy',type=float,default=1.)
     parser.add_argument('--bounds-tolerance',type=float,default=2.)
     parser.add_argument('--no-retry',action='store_true',help='Only use requested accuracy; diagnostic')

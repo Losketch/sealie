@@ -41,10 +41,10 @@ class DirectRelease(unittest.TestCase):
         (self.native/'svg').mkdir()
         write_json(self.native/'svg/manifest.json',self.derived)
         write_json(self.native/'svg/preprocess-report.json',dict(source_manifest_sha256=self.source_hash))
-        names=['svg/manifest.json','svg/preprocess-report.json',*[release.STEM+'.ttf.'+n for n in ('audit.csv','audit.csv.json','fill.csv','fill.csv.json')]]
+        names=['svg/manifest.json','svg/preprocess-report.json',*[release.stem(w)+'.ttf.'+n for w in release.PROFILES for n in ('timings.csv','audit.csv','audit.csv.json','fill.csv','fill.csv.json')]]
         for n in names[2:]: (self.native/n).write_text('test audit fixture')
         self.quality={'status':'needs-review','critical_glyphs':[]}
-        self.m=dict(source_commit=self.commit,source_svg_manifest_sha256=self.source_hash,derived_svg_manifest_sha256=sha(self.native/'svg/manifest.json'),glyph_count=1,weight=400,pen_width=30,quality=self.quality,files=[record(self.native/n,self.native) for n in release.NATIVE],reports=[record(self.native/n,self.native) for n in names])
+        self.m=dict(source_commit=self.commit,source_svg_manifest_sha256=self.source_hash,derived_svg_manifest_sha256=sha(self.native/'svg/manifest.json'),glyph_count=1,schema_version=2,status='needs-review',profiles=[dict(weight=w,style=style,pen_width=width,quality=self.quality) for w,(style,width) in release.PROFILES.items()],files=[record(self.native/n,self.native) for n in release.NATIVE],reports=[record(self.native/n,self.native) for n in names])
         self.save_manifest()
         # Unit-test staging, not actual font/audit computation (covered separately).
         for name, kwargs in [('source_codepoints',{'return_value':[0x3D000]}),('evaluate',{'side_effect':lambda *a:self.quality}),('TTFont',{}),('font_identity',{})]:
@@ -83,6 +83,18 @@ class DirectRelease(unittest.TestCase):
     def test_blocked(self):
         self.quality['status']='blocked'; self.save_manifest()
         with self.assertRaisesRegex(ValueError,'quality gate failed'): self.stage()
+
+    def test_missing_weight(self):
+        self.m['profiles'].pop(); self.save_manifest()
+        with self.assertRaisesRegex(ValueError,'all five Native'): self.stage()
+
+    def test_wrong_width(self):
+        self.m['profiles'][0]['pen_width']=30; self.save_manifest()
+        with self.assertRaisesRegex(ValueError,'Unexpected Native Contour profile'): self.stage()
+
+    def test_missing_weight_report(self):
+        self.m['reports']=[r for r in self.m['reports'] if r['name']!=release.stem(700)+'.ttf.fill.csv']; self.save_manifest()
+        with self.assertRaisesRegex(ValueError,'Missing native evidence'): self.stage()
 
     def test_invalid_format(self):
         n=release.ORIGINAL[0]; (self.old/n).write_bytes(b'bad format')

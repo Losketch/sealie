@@ -10,15 +10,25 @@ from pathlib import Path
 from sealie_bounds import UPM, ASCENT, DESCENT, ADVANCE, codepoint, selected_sources, read_reference, errors
 
 
-def run(svg_dir, font_path, limit=0, codepoints=(), tolerance=3.0, report=None):
+from weight_profiles import PROFILES, profile
+
+
+def run(svg_dir, font_path, limit=0, codepoints=(), tolerance=3.0, report=None, weight=None):
     from fontTools.ttLib import TTFont
     from fontTools.pens.boundsPen import BoundsPen
     if not math.isfinite(tolerance) or tolerance<=0:
         raise ValueError('Invalid tolerance')
     sources,_=selected_sources(svg_dir,limit,codepoints)
-    refs=[(cp,p,*read_reference(cp,p,r)) for cp,p,r in sources]
     rows=[]; issues=[]
     with TTFont(font_path) as f:
+        if 'fvar' in f:
+            raise ValueError('Expected static font')
+        actual_weight=f['OS/2'].usWeightClass
+        weight=actual_weight if weight is None else weight
+        if weight not in PROFILES or actual_weight != weight:
+            raise ValueError('Font weight does not match requested profile')
+        width=profile(weight)[1]
+        refs=[(cp,p,*read_reference(cp,p,r,width)) for cp,p,r in sources]
         cmap=f.getBestCmap() or {}
         expected_cp={cp for cp, *_ in refs}
         missing=expected_cp-set(cmap); extra=set(cmap)-expected_cp
@@ -66,7 +76,7 @@ def run(svg_dir, font_path, limit=0, codepoints=(), tolerance=3.0, report=None):
         writer=csv.DictWriter(fp,fieldnames=list(rows[0])); writer.writeheader();writer.writerows(rows)
     bad=[r['glyph'] for r in rows if r['status']!='OK']
     summary={'font':str(font_path),'scope':'bounds, cmap, advance and fixed metrics; not fill or topology validation',
-             'expected_glyphs':len(rows),'bounds_ok':len(rows)-len(bad),'flagged_glyphs':bad,
+             'weight':weight,'pen_width':width,'expected_glyphs':len(rows),'bounds_ok':len(rows)-len(bad),'flagged_glyphs':bad,
              'missing':[f'U+{cp:05X}' for cp in sorted(missing)],'extra':[f'U+{cp:05X}' for cp in sorted(extra)],
              'metrics':metrics,'issues':issues,'passed':not bad and not issues}
     Path(str(report)+'.json').write_text(json.dumps(summary,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
@@ -78,9 +88,10 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('svg_dir',type=Path); p.add_argument('font',type=Path)
     p.add_argument('--limit',type=int,default=0);p.add_argument('--codepoint',type=codepoint,action='append',default=[])
+    p.add_argument('--weight',type=int,choices=tuple(PROFILES),help='Defaults to font OS/2 weight class')
     p.add_argument('--bounds-tolerance',type=float,default=3.0);p.add_argument('--report',type=Path)
     a=p.parse_args()
-    try: result=run(a.svg_dir,a.font,a.limit,a.codepoint,a.bounds_tolerance,a.report)
+    try: result=run(a.svg_dir,a.font,a.limit,a.codepoint,a.bounds_tolerance,a.report,a.weight)
     except Exception as e: p.exit(1,f'ERROR: {e}\n')
     if not result['passed']: p.exit(2,'Audit flagged issues; do not release.\n')
 

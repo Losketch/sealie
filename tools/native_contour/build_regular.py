@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Full static Regular route: preprocess, FontForge stroke, audit, WOFF and manifest."""
+"""Independent static weight route: preprocess, FontForge stroke, audit, WOFF and manifest."""
 import argparse
 import csv
 import hashlib
@@ -14,7 +14,15 @@ from fontTools.ttLib import TTFont
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 FAMILY = 'Sealie Native Contour'
-STEM = 'Sealie-NativeContour-Regular'
+sys.path.insert(0, str(HERE/'tools'))
+from weight_profiles import PROFILES, profile
+
+
+def stem(weight):
+    return 'Sealie-NativeContour-'+profile(weight)[0]
+
+
+STEM = stem(400) # legacy diagnostic callers
 COUNT = 11328
 
 
@@ -54,48 +62,59 @@ def source_codepoints(manifest):
     return cps
 
 
-def font_identity(font, cps):
+def font_identity(font, cps, weight=400):
     need('glyf' in font and 'fvar' not in font and 'gvar' not in font, 'Expected static TrueType')
     need(set(font.getBestCmap()) == set(cps), 'Cmap mismatch')
-    need(font['head'].unitsPerEm == 1024 and font['OS/2'].usWeightClass == 400, 'Unexpected UPM or weight')
+    need(font['head'].unitsPerEm == 1024 and font['OS/2'].usWeightClass == weight, 'Unexpected UPM or weight')
     need(all(font['hmtx'][n][0] == 1024 for n in font.getBestCmap().values()), 'Advance mismatch')
 
 
-def normalize_metadata(path, cps):
-    # Keep all generated geometry and metric tables; only fill release name/license records.
+def normalize_metadata(path, cps, weight=400):
+    # Legacy RIBBI names distinguish non-Regular/non-Bold styles on Windows;
+    # typographic family/subfamily group all five independent static weights.
+    style, _ = profile(weight)
+    ps = stem(weight)
+    legacy_family = FAMILY if weight in (400,700) else FAMILY+' '+style
+    legacy_style = 'Bold' if weight == 700 else 'Regular'
     temp = path.with_suffix('.metadata.ttf')
     with TTFont(path, recalcBBoxes=False, recalcTimestamp=False) as font:
-        font_identity(font, cps)
+        font_identity(font, cps, weight)
         glyphs = font.getTableData('glyf')
+        os2, head = font['OS/2'], font['head']
+        os2.fsSelection = (os2.fsSelection & ~((1<<0)|(1<<5)|(1<<6)|(1<<9))) | ((1<<5) if weight==700 else (1<<6))
+        head.macStyle = (head.macStyle & ~3) | int(weight==700)
         for nid, value in {0:'Copyright 2026 ieb and Sealie contributors.',
-                           1:FAMILY, 2:'Regular', 4:FAMILY+' Regular',
-                           6:STEM, 13:'Licensed under the SIL Open Font License, Version 1.1.',
-                           14:'https://openfontlicense.org/', 16:FAMILY, 17:'Regular'}.items():
-            for n in list(font['name'].names):
-                if n.nameID == nid:
-                    font['name'].setName(value, nid, n.platformID, n.platEncID, n.langID)
+                           1:legacy_family, 2:legacy_style, 4:FAMILY+' '+style,
+                           6:ps, 13:'Licensed under the SIL Open Font License, Version 1.1.',
+                           14:'https://openfontlicense.org/', 16:FAMILY, 17:style,
+                           3:ps+';NativeContour-1.4.0;'+style}.items():
+            for name in list(font['name'].names):
+                if name.nameID == nid:
+                    font['name'].setName(value, nid, name.platformID, name.platEncID, name.langID)
             font['name'].setName(value,nid,3,1,0x409)
-        font['name'].setName(STEM+';NativeContour-1.3.1;Regular',3,3,1,0x409)
         font.save(temp)
     with TTFont(temp, recalcBBoxes=False, recalcTimestamp=False) as font:
-        font_identity(font, cps)
+        font_identity(font, cps, weight)
         need(font.getTableData('glyf') == glyphs, 'Metadata update changed glyf data')
     temp.replace(path)
 
 
-def make_woff(path, target, cps):
+def make_woff(path, target, cps, weight=400):
     with TTFont(path, recalcBBoxes=False, recalcTimestamp=False) as font:
         font.flavor = 'woff'
         font.save(target)
     with TTFont(path, recalcBBoxes=False) as ttf, TTFont(target, recalcBBoxes=False) as woff:
-        font_identity(woff, cps)
-        for tag in ('glyf','loca','hmtx','cmap','hhea','OS/2'):
+        font_identity(woff, cps, weight)
+        for tag in ('glyf','loca','hmtx','cmap','hhea','OS/2','name'):
             need(ttf.getTableData(tag) == woff.getTableData(tag), f'WOFF changed {tag}')
 
 
-def evaluate(bounds_path, fill_path, cps, derived_manifest=None):
+def evaluate(bounds_path, fill_path, cps, derived_manifest=None, weight=None):
     bounds = read_json(Path(str(bounds_path)+'.json'))
     fill = read_json(Path(str(fill_path)+'.json'))
+    if weight is not None:
+        for summary in (bounds,fill):
+            need(summary.get('weight')==weight and summary.get('pen_width')==profile(weight)[1], 'Audit weight/pen profile mismatch')
     expected = {f'U+{cp:05X}' for cp in cps}
     need(not bounds['missing'] and not bounds['extra'] and not bounds['issues'], 'Structural bounds/metrics audit failure')
     with bounds_path.open(encoding='utf-8-sig',newline='') as f:
@@ -134,7 +153,7 @@ def evaluate(bounds_path, fill_path, cps, derived_manifest=None):
                 automatic_bounds_passed=bounds['passed'], automatic_fill_passed=fill['passed'])
 
 
-def build(svg, out, fontforge):
+def build(svg, out, fontforge, weights=(400,)):
     svg, out = svg.resolve(), out.resolve()
     source_manifest = svg/'manifest.json'
     cps = source_codepoints(read_json(source_manifest))
@@ -143,27 +162,35 @@ def build(svg, out, fontforge):
     need(not out.exists(), 'Use a fresh output directory (preserve prior build evidence)')
     out.mkdir(parents=True)
     derived = out/'svg'
-    ttf, woff = out/(STEM+'.ttf'), out/(STEM+'.woff')
     run([sys.executable,HERE/'tools/svg_preprocess.py','--input',svg,'--output',derived,'--tolerance','0.4'])
-    run([fontforge,'-script',HERE/'svg_to_ttf.py',derived,ttf,'--font-name',FAMILY])
-    normalize_metadata(ttf, cps)
-    bounds, fill = Path(str(ttf)+'.audit.csv'), Path(str(ttf)+'.fill.csv')
-    run([sys.executable,HERE/'tools/audit_font.py',derived,ttf],allowed=(0,2))
-    run([sys.executable,HERE/'tools/audit_fill.py',derived,ttf],allowed=(0,2))
-    quality = evaluate(bounds,fill,cps,derived/'manifest.json')
-    need(sha(source_manifest)==source_hash, 'Source manifest changed during build')
     need(read_json(derived/'preprocess-report.json')['source_manifest_sha256']==source_hash, 'Preprocess provenance mismatch')
-    make_woff(ttf,woff,cps)
+    derived_hash = sha(derived/'manifest.json')
     reports = [derived/n for n in ('manifest.json','preprocess-report.json','preprocess-report.csv','preprocess-paths.csv')]
-    reports += [Path(str(ttf)+'.timings.csv'), bounds, Path(str(bounds)+'.json'), fill, Path(str(fill)+'.json')]
-    result = dict(schema_version=1, toolkit_version='1.3.1', source_commit=commit,
-                  source_svg_manifest_sha256=source_hash, derived_svg_manifest_sha256=sha(derived/'manifest.json'),
-                  glyph_count=COUNT, family=FAMILY, weight=400, pen_width=30,
-                  metrics={'upm':1024,'ascent':800,'descent':224}, quality=quality,
-                  files=[record(p,out) for p in (ttf,woff)], reports=[record(p,out) for p in reports])
+    files, profiles = [], []
+    for weight in weights:
+        style, width = profile(weight)
+        ttf, woff = out/(stem(weight)+'.ttf'), out/(stem(weight)+'.woff')
+        print(f'=== Native {style}: {weight}, pen {width} ===', flush=True)
+        run([fontforge,'-script',HERE/'svg_to_ttf.py',derived,ttf,'--font-name',FAMILY,'--weight',weight])
+        normalize_metadata(ttf, cps, weight)
+        bounds, fill = Path(str(ttf)+'.audit.csv'), Path(str(ttf)+'.fill.csv')
+        run([sys.executable,HERE/'tools/audit_font.py',derived,ttf,'--weight',weight],allowed=(0,2))
+        run([sys.executable,HERE/'tools/audit_fill.py',derived,ttf,'--weight',weight],allowed=(0,2))
+        quality = evaluate(bounds,fill,cps,derived/'manifest.json',weight)
+        make_woff(ttf,woff,cps,weight)
+        reports += [Path(str(ttf)+'.timings.csv'), bounds, Path(str(bounds)+'.json'), fill, Path(str(fill)+'.json')]
+        files += [record(p,out) for p in (ttf,woff)]
+        profiles.append(dict(weight=weight,style=style,pen_width=width,quality=quality))
+        need(sha(source_manifest)==source_hash and sha(derived/'manifest.json')==derived_hash, 'Source manifest changed during build')
+    status = 'blocked' if any(p['quality']['status']=='blocked' for p in profiles) else ('needs-review' if any(p['quality']['status']=='needs-review' for p in profiles) else 'passed')
+    result = dict(schema_version=2, toolkit_version='1.4.0', source_commit=commit,
+                  source_svg_manifest_sha256=source_hash, derived_svg_manifest_sha256=derived_hash,
+                  glyph_count=len(cps), family=FAMILY, profiles=profiles, status=status,
+                  metrics={'upm':1024,'ascent':800,'descent':224}, files=files,
+                  reports=[record(p,out) for p in reports])
     write_json(out/'native-build-manifest.json',result)
-    print(json.dumps(quality,indent=2))
-    need(quality['status']!='blocked','Critical fill screening flags: inspect artifact; release blocked')
+    print(json.dumps(profiles,indent=2))
+    need(status!='blocked','Critical fill screening flags: inspect artifact; release blocked')
 
 
 if __name__=='__main__':
@@ -171,4 +198,7 @@ if __name__=='__main__':
     p.add_argument('--svg-dir',type=Path,default=ROOT/'svg')
     p.add_argument('--output',type=Path,default=ROOT/'build/native-contour')
     p.add_argument('--fontforge',default='fontforge',help='FontForge executable or extracted AppRun')
-    a=p.parse_args(); build(a.svg_dir,a.output,a.fontforge)
+    group=p.add_mutually_exclusive_group()
+    group.add_argument('--weight',type=int,choices=tuple(PROFILES),default=400)
+    group.add_argument('--all-weights',action='store_true')
+    a=p.parse_args(); build(a.svg_dir,a.output,a.fontforge,tuple(PROFILES) if a.all_weights else (a.weight,))

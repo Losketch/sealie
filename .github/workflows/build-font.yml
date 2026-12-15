@@ -33,9 +33,9 @@ jobs:
             build/normalized-build-provenance.json
             OFL-1.1.txt
             LICENSE-OFL.txt
-  native-regular:
+  native-static:
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -62,14 +62,14 @@ jobs:
           "$NATIVE_FONTFORGE" -lang=py -c 'import fontforge; assert hasattr(fontforge.layer(), "stroke"); print(fontforge.version())'
       - name: Native Contour tests
         run: python -m unittest discover -s tools/native_contour/tests -v
-      - name: Verify shared source and build static Regular
+      - name: Verify shared source and build five independent static weights
         run: |
           python tools/sync_components.py --check
           python tools/build_fonts.py --route native --svg-dir svg --output build --fontforge "$NATIVE_FONTFORGE"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: Sealie-NativeContour-Regular
+          name: Sealie-NativeContour-static
           if-no-files-found: warn
           path: |
             build/native-contour/*.ttf

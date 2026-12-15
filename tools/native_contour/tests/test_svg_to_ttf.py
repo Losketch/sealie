@@ -34,7 +34,7 @@ class Layer(list):
         # Mock geometry: rectangular bounding box, NOT FontForge output.
         self.calls=(args,opts)
         self.source=tuple((p.x,p.y) for p in self[0]),self[0].closed
-        b=self.boundingBox(); self[:]=make_layer((b[0]-15,b[1]-15,b[2]+15,b[3]+15))
+        b=self.boundingBox(); r=args[1]/2; self[:]=make_layer((b[0]-r,b[1]-r,b[2]+r,b[3]+r))
 
 def make_layer(box):
     if box is None:return Layer()

@@ -23,7 +23,7 @@ def selected_sources(directory, limit=0, codepoints=()):
     return [(cp, files[cp], rows.get(cp)) for cp in cps], len(files)
 
 
-def source_bounds(data, cp):
+def source_bounds(data, cp, stroke_width=30.0):
     root = ET.fromstring(data)
     if (root.tag != NS+'svg' or set(root.attrib) != ROOT_KEYS or
         root.get('viewBox') != '0 0 1024 1024' or
@@ -46,18 +46,20 @@ def source_bounds(data, cp):
             points.extend(pts)
     if not points:
         raise ValueError('No drawable paths (M-only paths have no SVG stroke)')
-    r = float(GROUP['stroke-width']) / 2
+    if not math.isfinite(stroke_width) or stroke_width <= 0:
+        raise ValueError("Invalid stroke width")
+    r = stroke_width / 2
     offset = ASCENT - SVG_BASELINE
     return (min(x for x,y in points)-r, min(y for x,y in points)+offset-r,
             max(x for x,y in points)+r, max(y for x,y in points)+offset+r)
 
 
-def read_reference(cp, path, row=None):
+def read_reference(cp, path, row=None, stroke_width=30.0):
     data = path.read_bytes()
     digest = sha(data)
     if row is not None and row.get('svg_sha256') != digest:
         raise ValueError(f'SVG manifest hash mismatch: {path.name}')
-    return source_bounds(data, cp), digest
+    return source_bounds(data, cp, stroke_width), digest
 
 
 def errors(actual, expected):
