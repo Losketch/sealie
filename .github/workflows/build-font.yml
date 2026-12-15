@@ -20,7 +20,7 @@ jobs:
       - run: python tools/cleanup_caps.py --check
       - run: python tools/cleanup_centerlines.py --check
       - run: python tools/check_composition.py --check
-      - run: python tools/build_normalized_fonts.py --svg-dir svg --output build --workers 2
+      - run: python tools/build_fonts.py --route normalized --svg-dir svg --output build --workers 2
       - uses: actions/upload-artifact@v4
         with:
           name: Sealie-SmallSeal-normalized
@@ -30,5 +30,53 @@ jobs:
             build/variable.css
             build/variable/*.woff
             build/build-manifest.json
+            build/normalized-build-provenance.json
+            OFL-1.1.txt
+            LICENSE-OFL.txt
+  native-regular:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: tools/native_contour/requirements.txt
+      - name: Install isolated Native Contour dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcairo2 libgl1 libxkbcommon0
+          python -m pip install -r tools/native_contour/requirements.txt -r requirements.txt
+      - name: Install pinned FontForge 20251009 (no FUSE required)
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --location --retry 3 -o fontforge.AppImage https://github.com/fontforge/fontforge/releases/download/20251009/FontForge-2025-10-09-Linux-x86_64.AppImage
+          echo 'bf72ec45305c663da7d2288822b7d2cfc37846716322bdca4075273c0cef8294  fontforge.AppImage' | sha256sum --check
+          chmod +x fontforge.AppImage
+          ./fontforge.AppImage --appimage-extract > /dev/null
+          echo "NATIVE_FONTFORGE=$RUNNER_TEMP/squashfs-root/AppRun" >> "$GITHUB_ENV"
+          echo "APPDIR=$RUNNER_TEMP/squashfs-root" >> "$GITHUB_ENV"
+      - name: Verify FontForge Python and Stroke entrypoint
+        run: |
+          "$NATIVE_FONTFORGE" -lang=py -c 'import fontforge; assert hasattr(fontforge.layer(), "stroke"); print(fontforge.version())'
+      - name: Native Contour tests
+        run: python -m unittest discover -s tools/native_contour/tests -v
+      - name: Verify shared source and build static Regular
+        run: |
+          python tools/sync_components.py --check
+          python tools/build_fonts.py --route native --svg-dir svg --output build --fontforge "$NATIVE_FONTFORGE"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Sealie-NativeContour-Regular
+          if-no-files-found: warn
+          path: |
+            build/native-contour/*.ttf
+            build/native-contour/*.woff
+            build/native-contour/*.csv
+            build/native-contour/*.json
+            build/native-contour/svg/*.json
+            build/native-contour/svg/*.csv
             OFL-1.1.txt
             LICENSE-OFL.txt

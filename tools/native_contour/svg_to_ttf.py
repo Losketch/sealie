@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""Sealie native contour Stroke -> static TTF. Run via fontforge -script.
+Canonical RDP M/L/Z input; no SVG Importer or global outline cleanup.
+"""
+import argparse
+import collections
+import csv
+import json
+import math
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / 'tools'))
+from sealie_bounds import (UPM, ASCENT, DESCENT, ADVANCE, codepoint,
+                          selected_sources, sha, errors)
+
+from native_stroke import parse_strokes, build_layer
+
+VERSION = '1.3.1'
+
+
+def import_modes(accuracy=1.0, retry=True, simplify=True):
+    if not math.isfinite(accuracy) or accuracy <= 0:
+        raise ValueError('accuracy must be finite and positive')
+    values = list(dict.fromkeys([accuracy, .5, .25, .1] if retry else [accuracy]))
+    modes = [(f'accuracy-{v*100:03.0f}' if v in (1., .5, .25, .1) else f'accuracy-{v:g}',
+              {'accuracy': v, 'simplify': simplify}) for v in values]
+    if retry and simplify:
+        modes.append(('no-simplify', {'accuracy': .25, 'simplify': False}))
+    return modes
+
+
+def bounds(glyph):
+    return tuple(glyph.boundingBox()) if len(glyph.foreground) else None
+
+
+def stroke_adaptive(ff, glyph, strokes, expected, *, accuracy=1., tolerance=2., retry=True,
+                    simplify=True, extrema=False, removeoverlap='contour', trace=False):
+    """Rebuild the entire candidate on retry, without touching accepted glyphs."""
+    if glyph.foreground.is_quadratic:
+        raise ValueError('Native Stroke requires cubic foreground (as in the verified probe)')
+    attempts = []
+    for mode, options in import_modes(accuracy, retry, simplify):
+        start = time.perf_counter()
+        row = {'mode':mode, **options, 'removeoverlap':removeoverlap, 'extrema':extrema}
+        try:
+            layer, strokes_report = build_layer(ff, strokes, tolerance=tolerance, trace=trace,
+                extrema=extrema, removeoverlap=removeoverlap, **options)
+            row['strokes'] = strokes_report
+            glyph.setLayer(layer, 1)
+            actual = bounds(glyph)
+            err, outward, inward = errors(actual, expected)
+            row.update(bounds=actual if actual is not None and all(map(math.isfinite, actual)) else None,
+                       error=err if math.isfinite(err) else None,
+                       outward=outward if math.isfinite(outward) else None,
+                       inward=inward if math.isfinite(inward) else None)
+            if err <= tolerance and actual[1] >= -DESCENT and actual[3] <= ASCENT:
+                row.update(status='OK', seconds=time.perf_counter()-start)
+                attempts.append(row)
+                return mode, options, attempts
+            raise ValueError(f'glyph bounds mismatch: error={err:.3f} bounds={actual}')
+        except Exception as e:
+            row.update(status='ERROR', exception=str(e), seconds=time.perf_counter()-start)
+            if hasattr(e, 'stroke_records'):
+                row['strokes'] = e.stroke_records
+            attempts.append(row)
+            glyph.clear()
+            print(f'  RETRY U+{glyph.unicode:X} {mode}: {e}',flush=True)
+    glyph.clear()
+    exc = RuntimeError('No acceptable native outline')
+    exc.attempts = attempts
+    raise exc
+
+
+def configure_font(font, name):
+    font.encoding = 'UnicodeFull'
+    font.em = UPM
+    font.ascent = ASCENT
+    font.descent = DESCENT
+    font.familyname = name
+    font.fullname = name+' Regular'
+    font.fontname = ''.join(c for c in name if c.isascii() and c.isalnum()) + '-Regular'
+    font.version = '1.0'
+    # Match the current diagnostic coordinate profile, not the older L2 metrics.
+    for field in ('hhea_ascent_add','hhea_descent_add','os2_typoascent_add','os2_typodescent_add',
+                  'os2_winascent_add','os2_windescent_add'):
+        setattr(font, field, False)
+    font.hhea_ascent, font.hhea_descent, font.hhea_linegap = ASCENT, -DESCENT, 0
+    font.os2_typoascent, font.os2_typodescent, font.os2_typolinegap = ASCENT, -DESCENT, 0
+    font.os2_winascent, font.os2_windescent = ASCENT, DESCENT
+    font.os2_use_typo_metrics = True
+
+
+FIELDS = ['glyph','file','size_bytes','create_s','import_s','width_s','total_s','import_mode','accuracy',
+          'simplify','attempt_count','removeoverlap','extrema','source_strokes','contours','points','bounds_error','outward_error','inward_error',
+          'expected_xmin','expected_ymin','expected_xmax','expected_ymax','xmin','ymin','xmax','ymax',
+          'svg_sha256','status','error','attempts_json']
+
+
+def build(args):
+    import fontforge
+    sources, available = selected_sources(args.svg_dir, args.limit, args.codepoint)
+    # Validate inputs before allocating the FontForge font. Never process a stale manifest.
+    refs = []
+    for cp,p,row in sources:
+        data = p.read_bytes()
+        digest = sha(data)
+        if row is not None and row.get('svg_sha256') != digest:
+            raise ValueError(f'SVG manifest hash mismatch: {p.name}')
+        strokes, expected = parse_strokes(data, cp)
+        refs.append((cp,p,expected,digest,strokes))
+    if not refs:
+        raise ValueError('No selected SVGs')
+    output = args.output_ttf.resolve()
+    if output.suffix.lower() != '.ttf':
+        raise ValueError('Expected .ttf output')
+    if output.exists() and not args.overwrite:
+        raise ValueError('Output exists; use --overwrite or choose another filename')
+    output.parent.mkdir(parents=True, exist_ok=True)
+    report = Path(str(output)+'.timings.csv')
+    if report.exists() and not args.overwrite:
+        raise ValueError('Timing report exists; use --overwrite or choose another filename')
+    font = fontforge.font()
+    start = time.perf_counter()
+    records = []
+    failed = []
+    print(f'SVG directory: {args.svg_dir.resolve()}\nFound {available} SVG files\n本次处理: {len(refs)} / {available}', flush=True)
+    try:
+        configure_font(font,args.font_name)
+        with report.open('w',encoding='utf-8-sig',newline='') as f:
+            writer = csv.DictWriter(f,fieldnames=FIELDS)
+            writer.writeheader()
+            for index,(cp,path,expected,digest,strokes) in enumerate(refs,1):
+                row = {'glyph': f'U+{cp:05X}', 'file':path.name,'size_bytes':path.stat().st_size,
+                       'svg_sha256':digest, 'source_strokes':len(strokes), **dict(zip(('expected_xmin','expected_ymin','expected_xmax','expected_ymax'),expected))}
+                t0 = time.perf_counter()
+                glyph = None
+                try:
+                    if args.trace_imports or args.trace_strokes:
+                        print(f'BEGIN {path.name}',flush=True)
+                    glyph = font.createChar(cp)
+                    t1 = time.perf_counter()
+                    row['create_s'] = t1-t0
+                    mode, options, attempts = stroke_adaptive(
+                        fontforge,glyph,strokes,expected,accuracy=args.accuracy,tolerance=args.bounds_tolerance,
+                        retry=not args.no_retry,simplify=not args.no_simplify,extrema=args.extrema,
+                        removeoverlap=args.remove_overlap,trace=args.trace_strokes)
+                    t2 = time.perf_counter()
+                    glyph.width = ADVANCE
+                    t3 = time.perf_counter()
+                    actual = bounds(glyph)
+                    if actual is None or actual[1] < -DESCENT or actual[3] > ASCENT:
+                        raise RuntimeError(f'Outline exceeds fixed vertical metrics: {actual}')
+                    err,outward,inward = errors(actual,expected)
+                    row.update(import_s=t2-t1,width_s=t3-t2,total_s=t3-t0,import_mode=mode,
+                               accuracy=options['accuracy'],simplify=options['simplify'],attempt_count=len(attempts),
+                               removeoverlap=args.remove_overlap,extrema=args.extrema,contours=len(glyph.foreground),points=sum(len(c) for c in glyph.foreground),
+                               bounds_error=err,outward_error=outward,inward_error=inward,status='OK',
+                               attempts_json=json.dumps(attempts,allow_nan=False))
+                    row.update(zip(('xmin','ymin','xmax','ymax'),actual))
+                    records.append(row)
+                    if len(attempts)>1:
+                        print(f'  ACCEPT {path.name} {mode} error={err:.3f}',flush=True)
+                except Exception as exc:
+                    if glyph is not None:
+                        glyph.clear()
+                    row.update(status='ERROR',error=str(exc),total_s=time.perf_counter()-t0,
+                               attempts_json=json.dumps(getattr(exc,'attempts',[]),allow_nan=False))
+                    failed.append(path.name)
+                    print(f'ERROR {path.name}: {exc}',flush=True)
+                writer.writerow(row)
+                f.flush()
+                if index % 5 == 0 or index == len(refs):
+                    avg=sum(r['import_s'] for r in records)/max(1,len(records))
+                    print(f'[{index}/{len(refs)}] Current: {path.name} | Import: {row.get("import_s",0):.3f}s | Average: {avg:.3f}s',flush=True)
+        print(f'\n========== IMPORT REPORT ==========\nImported: {len(records)}\nFailed: {len(failed)}')
+        for key in ('create_s','import_s','width_s'):
+            print(f'{key}: {sum(r[key] for r in records):.3f}s')
+        print('Accepted modes:',dict(collections.Counter(r['import_mode'] for r in records)))
+        print('Backend: native; overlap:',args.remove_overlap)
+        print('========== SLOWEST 20 GLYPHS ==========')
+        for r in sorted(records,key=lambda r:r['import_s'],reverse=True)[:20]:
+            print(f"{r['glyph']:>10} | {r['import_s']:8.3f}s | {r['size_bytes']:10} bytes | {r['import_mode']}")
+        print('Timing CSV:',report,flush=True)
+        if failed:
+            raise RuntimeError(f'{len(failed)} glyphs failed; no new font generated. See {report}')
+        # Generate to a temporary sibling, replacing the target only on success.
+        with tempfile.TemporaryDirectory(prefix='.sealie-ttf-',dir=output.parent) as tmp:
+            candidate = Path(tmp)/output.name
+            t=time.perf_counter()
+            font.generate(str(candidate))
+            if not candidate.is_file() or not candidate.stat().st_size:
+                raise RuntimeError('FontForge did not generate a font')
+            print(f'Generation time: {time.perf_counter()-t:.2f}s')
+            os.replace(candidate,output)
+        print(f'Total time: {time.perf_counter()-start:.2f}s\nSaved: {output}\nRun tools/audit_font.py and tools/audit_fill.py before release.',flush=True)
+    finally:
+        font.close()
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--version',action='version',version=VERSION)
+    parser.add_argument('svg_dir',nargs='?',type=Path,default=Path('svg'))
+    parser.add_argument('output_ttf',nargs='?',type=Path,default=Path('you.ttf'))
+    parser.add_argument('--limit',type=int,default=0)
+    parser.add_argument('--codepoint',action='append',type=codepoint,default=[],help='repeat for targeted tests (U+3D1BE)')
+    parser.add_argument('--accuracy',type=float,default=1.)
+    parser.add_argument('--bounds-tolerance',type=float,default=2.)
+    parser.add_argument('--no-retry',action='store_true',help='Only use requested accuracy; diagnostic')
+    parser.add_argument('--no-simplify',action='store_true',help='Disable internal Stroke simplification on every attempt')
+    parser.add_argument('--remove-overlap',choices=('contour','layer','none'),default='contour',help='Native overlap mode; layer/none for diagnostics only')
+    parser.add_argument('--extrema',action='store_true',help='Enable Stroke extrema insertion (diagnostic)')
+    parser.add_argument('--trace-strokes',action='store_true',help='Trace each source stroke; useful for native warnings')
+    parser.add_argument('--trace-imports',action='store_true',help='Log each glyph before import for native warning attribution')
+    parser.add_argument('--overwrite',action='store_true')
+    parser.add_argument('--font-name',default='You Font')
+    args=parser.parse_args()
+    if not math.isfinite(args.bounds_tolerance) or args.bounds_tolerance<=0:
+        parser.error('bounds tolerance must be finite and positive')
+    try:
+        import_modes(args.accuracy,not args.no_retry,not args.no_simplify)
+        build(args)
+    except Exception as exc:
+        parser.exit(1,f'ERROR: {exc}\n')
+
+
+if __name__=='__main__':
+    main()

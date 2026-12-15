@@ -1,0 +1,65 @@
+test_circle_rotated_45 (test_curve_bounds.TestCurveBounds.test_circle_rotated_45) ... ok
+test_closing_curve_offcurve_start (test_curve_bounds.TestCurveBounds.test_closing_curve_offcurve_start) ... ok
+test_cubic_control_overshoot_is_not_curve_spike (test_curve_bounds.TestCurveBounds.test_cubic_control_overshoot_is_not_curve_spike) ... ok
+test_degenerate_linear_derivative (test_curve_bounds.TestCurveBounds.test_degenerate_linear_derivative) ... ok
+test_invalid_control_count (test_curve_bounds.TestCurveBounds.test_invalid_control_count) ... ok
+test_no_anchor (test_curve_bounds.TestCurveBounds.test_no_anchor) ... ok
+test_random_against_fonttools (test_curve_bounds.TestCurveBounds.test_random_against_fonttools) ... ok
+test_true_spike_rejected (test_curve_bounds.TestCurveBounds.test_true_spike_rejected) ... ok
+test_bad_hash_no_partial_output (test_svg_preprocess.TestPreprocess.test_bad_hash_no_partial_output) ... ok
+test_closure_only_counts_as_change (test_svg_preprocess.TestPreprocess.test_closure_only_counts_as_change) ... ok
+test_corner (test_svg_preprocess.TestPreprocess.test_corner) ... ok
+test_default_normalizes_open_seam (test_svg_preprocess.TestPreprocess.test_default_normalizes_open_seam) ... ok
+test_degenerate_loops_remain_open (test_svg_preprocess.TestPreprocess.test_degenerate_loops_remain_open) ... ok
+test_deterministic_svg (test_svg_preprocess.TestPreprocess.test_deterministic_svg) ... ok
+test_existing_z_not_normalized (test_svg_preprocess.TestPreprocess.test_existing_z_not_normalized) ... ok
+test_line (test_svg_preprocess.TestPreprocess.test_line) ... ok
+test_loop (test_svg_preprocess.TestPreprocess.test_loop) ... ok
+test_manifest_limit_and_source_unchanged (test_svg_preprocess.TestPreprocess.test_manifest_limit_and_source_unchanged) ... [1/1] U3D000.svg
+ok
+test_near_seam_remains_open (test_svg_preprocess.TestPreprocess.test_near_seam_remains_open) ... ok
+test_open_seam (test_svg_preprocess.TestPreprocess.test_open_seam) ... ok
+test_real_fixtures (test_svg_preprocess.TestPreprocess.test_real_fixtures) ... ok
+test_reject_curve (test_svg_preprocess.TestPreprocess.test_reject_curve) ... ok
+test_report_closure_counts (test_svg_preprocess.TestPreprocess.test_report_closure_counts) ... [1/1] U3D000.svg
+[1/1] U3D000.svg
+ok
+test_reverse (test_svg_preprocess.TestPreprocess.test_reverse) ... ok
+test_shared_seam_kept (test_svg_preprocess.TestPreprocess.test_shared_seam_kept) ... ok
+test_shared_vertex (test_svg_preprocess.TestPreprocess.test_shared_vertex) ... ok
+test_single_point (test_svg_preprocess.TestPreprocess.test_single_point) ... ok
+test_z_and_metadata (test_svg_preprocess.TestPreprocess.test_z_and_metadata) ... ok
+test_all_native_fixtures (test_svg_to_ttf.TestNative.test_all_native_fixtures) ... ok
+test_bad_transform (test_svg_to_ttf.TestNative.test_bad_transform) ... ok
+test_closed (test_svg_to_ttf.TestNative.test_closed) ... ok
+test_dedup (test_svg_to_ttf.TestNative.test_dedup) ... ok
+test_default_accepts (test_svg_to_ttf.TestNative.test_default_accepts) ... ok
+test_defaults (test_svg_to_ttf.TestNative.test_defaults) ... ok
+test_dot (test_svg_to_ttf.TestNative.test_dot) ... ok
+test_exception_retry (test_svg_to_ttf.TestNative.test_exception_retry) ...   RETRY U+3D66E accuracy-100: stroke
+ok
+test_failure_clears (test_svg_to_ttf.TestNative.test_failure_clears) ...   RETRY U+3D66E accuracy-100: glyph bounds mismatch: error=916.000 bounds=(252, -1012, 772, 672)
+ok
+test_invalid_accuracy (test_svg_to_ttf.TestNative.test_invalid_accuracy) ... ok
+test_inward_and_outward (test_svg_to_ttf.TestNative.test_inward_and_outward) ... ok
+test_local_bounds (test_svg_to_ttf.TestNative.test_local_bounds) ... ok
+test_move_only (test_svg_to_ttf.TestNative.test_move_only) ... ok
+test_no_retry (test_svg_to_ttf.TestNative.test_no_retry) ... ok
+test_no_simplify_all_attempts (test_svg_to_ttf.TestNative.test_no_simplify_all_attempts) ... ok
+test_no_simplify_fallback (test_svg_to_ttf.TestNative.test_no_simplify_fallback) ...   RETRY U+3D66E accuracy-100: glyph bounds mismatch: error=916.000 bounds=(252, -1012, 772, 672)
+  RETRY U+3D66E accuracy-050: glyph bounds mismatch: error=916.000 bounds=(252, -1012, 772, 672)
+  RETRY U+3D66E accuracy-025: glyph bounds mismatch: error=916.000 bounds=(252, -1012, 772, 672)
+  RETRY U+3D66E accuracy-010: glyph bounds mismatch: error=916.000 bounds=(252, -1012, 772, 672)
+ok
+test_nonfinite (test_svg_to_ttf.TestNative.test_nonfinite) ... ok
+test_open_output (test_svg_to_ttf.TestNative.test_open_output) ... ok
+test_order (test_svg_to_ttf.TestNative.test_order) ... ok
+test_real_probe_equivalence (test_svg_to_ttf.TestNative.test_real_probe_equivalence) ... ok
+test_retry (test_svg_to_ttf.TestNative.test_retry) ...   RETRY U+3D66E accuracy-100: glyph bounds mismatch: error=916.000 bounds=(252, -1012, 772, 672)
+ok
+test_source_bounds (test_svg_to_ttf.TestNative.test_source_bounds) ... ok
+
+----------------------------------------------------------------------
+Ran 50 tests in 0.074s
+
+OK

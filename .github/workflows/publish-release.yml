@@ -63,6 +63,7 @@ jobs:
               runtime_environment.write('RELEASE_TAG=' + release_tag + '\n')
           names = {f'Sealie-{name}.ttf' for name in ('Light','Regular','Medium','SemiBold','Bold','Variable')}
           names |= {'Sealie-Regular.woff','Sealie-Variable.woff','font-hashes.json','LICENSE-OFL.txt','OFL-1.1.txt'}
+          names |= {'Sealie-NativeContour-Regular.ttf','Sealie-NativeContour-Regular.woff','Sealie-NativeContour-build.json'}
           need({r['name'] for r in manifest['assets']} == names and len(manifest['assets']) == len(names), 'Unexpected asset set')
           output = root / 'publish'
           output.mkdir()
@@ -93,12 +94,29 @@ jobs:
           hashes = json.loads((output / 'font-hashes.json').read_text())
           need(hashes['source_svg_manifest_sha256'] == manifest['source_svg_manifest_sha256'], 'SVG identity mismatch')
           bound = {r['name']: r for r in manifest['assets']}
+          expected_hash_names = {name for name in names if name.endswith(('.ttf','.woff'))} | {'Sealie-NativeContour-build.json'}
+          need(len(hashes['files']) == len(expected_hash_names) and {r['name'] for r in hashes['files']} == expected_hash_names, 'Incomplete font hashes')
+          need(hashes['source_commit'] == source_commit, 'Hash source commit mismatch')
           for row in hashes['files']:
               actual = bound[row['name']]
               need(row['bytes'] == actual['bytes'] and row['sha256'] == actual['sha256'], 'Font hash identity mismatch')
+          native = json.loads((output / 'Sealie-NativeContour-build.json').read_text())
+          need(native['source_commit'] == source_commit and native['source_svg_manifest_sha256'] == manifest['source_svg_manifest_sha256'], 'Native source identity mismatch')
+          need(native['glyph_count'] == 11328 and native['weight'] == 400 and native['pen_width'] == 30, 'Unexpected Native Contour profile')
+          native_names = {'Sealie-NativeContour-Regular.ttf','Sealie-NativeContour-Regular.woff'}
+          need(len(native['files']) == 2 and {r['name'] for r in native['files']} == native_names, 'Invalid native file set')
+          for row in native['files']:
+              actual = bound[row['name']]
+              need(row['bytes'] == actual['bytes'] and row['sha256'] == actual['sha256'], 'Native font identity mismatch')
+          quality, review = native['quality'], native['release_review']
+          need(review['source_commit'] == source_commit and not quality['critical_glyphs'], 'Native release blocked')
+          need((quality['status'] == 'passed' and review['status'] == 'not-required') or
+               (quality['status'] == 'needs-review' and review['status'] == 'accepted' and bool(review['reason'].strip())), 'Native review not accepted')
           PY
       - name: Attach individual fonts, hashes and licenses to the draft release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-        run: gh release upload "$RELEASE_TAG" publish/* --clobber
+        run: |
+          test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = true
+          gh release upload "$RELEASE_TAG" publish/* --clobber

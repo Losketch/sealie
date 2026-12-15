@@ -6,6 +6,8 @@ Each `Uxxxxx.svg` uses a 1024-unit advance, a 30-unit round pen and exact center
 
 ## Build
 
+The repository supports two build routes from the same maintained SVGs. `python tools/build_fonts.py --route all --svg-dir svg --output build` runs both; install the Native Contour dependencies and FontForge first (see [Native Contour and release integration](BUILD-STATIC-NATIVE.md)). The commands below remain the original variable-font and compatible static-master route. The Build font from SVG workflow now runs both routes and uploads separate artifacts.
+
 With Python 3.11 or newer, run from the repository root:
 
 ```sh

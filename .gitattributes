@@ -1,0 +1,3 @@
+# SVG and JSON manifests are byte-hashed; all platforms must check them out as LF.
+*.svg text eol=lf
+*.json text eol=lf
