@@ -1,122 +1,136 @@
 name: Publish font release assets
 
 on:
-  push:
-    branches: ['release-assets-*']
   workflow_dispatch:
     inputs:
-      payload_ref:
-        description: Commit SHA of the temporary verified font payload
-        required: true
-        type: string
-      source_commit:
-        description: Font source commit recorded in the payload
+      build_run_id:
+        description: Successful Build font from SVG run ID on main
         required: true
         type: string
       release_tag:
-        description: Existing draft release to receive the font files
+        description: Existing draft release tag (target the build source SHA)
         required: true
-        default: v1.0.0
+        type: string
+      accept_native_review:
+        description: Review reason for this exact build (required if flagged)
+        required: false
         type: string
 
 permissions:
-  contents: write
+  actions: read
+  contents: read
 
 concurrency:
-  group: release-assets-${{ inputs.release_tag || github.ref_name }}
+  group: release-assets-${{ inputs.release_tag }}
   cancel-in-progress: false
 
 jobs:
   upload:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.payload_ref || github.sha }}
-          fetch-depth: 1
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - name: Verify and assemble exact font assets
-        env:
-          RELEASE_TAG: ${{ inputs.release_tag }}
-          SOURCE_COMMIT: ${{ inputs.source_commit }}
-          PAYLOAD_REF: ${{ inputs.payload_ref || github.sha }}
-        run: |
-          python - <<'PY'
-          from pathlib import Path
-          import hashlib, json, os, re
-          root = Path.cwd().resolve()
-          def need(condition, message):
-              if not condition:
-                  raise ValueError(message)
-          manifest = json.loads((root / 'asset-manifest.json').read_text())
-          source_commit = os.environ.get('SOURCE_COMMIT') or manifest['source_commit']
-          release_tag = os.environ.get('RELEASE_TAG') or manifest['release_tag']
-          need(re.fullmatch(r'[0-9a-f]{40}', source_commit), 'Invalid source commit')
-          need(re.fullmatch(r'[0-9a-f]{40}', os.environ['PAYLOAD_REF']), 'Invalid payload commit')
-          need(re.fullmatch(r'v\d+\.\d+\.\d+', release_tag), 'Invalid version tag')
-          need(manifest['source_commit'] == source_commit, 'Source commit mismatch')
-          need(manifest['release_tag'] == release_tag, 'Release tag mismatch')
-          with open(os.environ['GITHUB_ENV'], 'a') as runtime_environment:
-              runtime_environment.write('RELEASE_TAG=' + release_tag + '\n')
-          names = {f'Sealie-{name}.ttf' for name in ('Light','Regular','Medium','SemiBold','Bold','Variable')}
-          names |= {'Sealie-Regular.woff','Sealie-Variable.woff','font-hashes.json','LICENSE-OFL.txt','OFL-1.1.txt'}
-          names |= {'Sealie-NativeContour-Regular.ttf','Sealie-NativeContour-Regular.woff','Sealie-NativeContour-build.json'}
-          need({r['name'] for r in manifest['assets']} == names and len(manifest['assets']) == len(names), 'Unexpected asset set')
-          output = root / 'publish'
-          output.mkdir()
-          for asset in manifest['assets']:
-              digest = hashlib.sha256()
-              size = 0
-              with (output / asset['name']).open('wb') as target:
-                  for part in asset['parts']:
-                      name = part['file']
-                      need(re.fullmatch(r'parts/[A-Za-z0-9_.-]+', name), 'Invalid payload part')
-                      source = root / name
-                      need(source.resolve().is_relative_to(root) and source.is_file(), 'Payload part escapes checkout')
-                      part_digest = hashlib.sha256()
-                      part_size = 0
-                      with source.open('rb') as stream:
-                          for block in iter(lambda: stream.read(1024 * 1024), b''):
-                              target.write(block)
-                              digest.update(block)
-                              part_digest.update(block)
-                              size += len(block)
-                              part_size += len(block)
-                      need(part_size == part['bytes'] and part_digest.hexdigest() == part['sha256'], 'Corrupt payload part')
-              need(size == asset['bytes'] and digest.hexdigest() == asset['sha256'], 'Corrupt font asset')
-              if asset['name'].endswith(('.ttf', '.woff')):
-                  with (output / asset['name']).open('rb') as stream:
-                      need(stream.read(4) == (b'wOFF' if asset['name'].endswith('.woff') else b'\x00\x01\x00\x00'), 'Invalid font format')
-              print(f"Verified {asset['name']}: {size} bytes")
-          hashes = json.loads((output / 'font-hashes.json').read_text())
-          need(hashes['source_svg_manifest_sha256'] == manifest['source_svg_manifest_sha256'], 'SVG identity mismatch')
-          bound = {r['name']: r for r in manifest['assets']}
-          expected_hash_names = {name for name in names if name.endswith(('.ttf','.woff'))} | {'Sealie-NativeContour-build.json'}
-          need(len(hashes['files']) == len(expected_hash_names) and {r['name'] for r in hashes['files']} == expected_hash_names, 'Incomplete font hashes')
-          need(hashes['source_commit'] == source_commit, 'Hash source commit mismatch')
-          for row in hashes['files']:
-              actual = bound[row['name']]
-              need(row['bytes'] == actual['bytes'] and row['sha256'] == actual['sha256'], 'Font hash identity mismatch')
-          native = json.loads((output / 'Sealie-NativeContour-build.json').read_text())
-          need(native['source_commit'] == source_commit and native['source_svg_manifest_sha256'] == manifest['source_svg_manifest_sha256'], 'Native source identity mismatch')
-          need(native['glyph_count'] == 11328 and native['weight'] == 400 and native['pen_width'] == 30, 'Unexpected Native Contour profile')
-          native_names = {'Sealie-NativeContour-Regular.ttf','Sealie-NativeContour-Regular.woff'}
-          need(len(native['files']) == 2 and {r['name'] for r in native['files']} == native_names, 'Invalid native file set')
-          for row in native['files']:
-              actual = bound[row['name']]
-              need(row['bytes'] == actual['bytes'] and row['sha256'] == actual['sha256'], 'Native font identity mismatch')
-          quality, review = native['quality'], native['release_review']
-          need(review['source_commit'] == source_commit and not quality['critical_glyphs'], 'Native release blocked')
-          need((quality['status'] == 'passed' and review['status'] == 'not-required') or
-               (quality['status'] == 'needs-review' and review['status'] == 'accepted' and bool(review['reason'].strip())), 'Native review not accepted')
-          PY
-      - name: Attach individual fonts, hashes and licenses to the draft release
+      - name: Verify build run identity
+        id: source
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          BUILD_RUN_ID: ${{ inputs.build_run_id }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
-          test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = true
-          gh release upload "$RELEASE_TAG" publish/* --clobber
+          python - <<'PY'
+          import json, os, re, subprocess
+          run_id, tag = os.environ['BUILD_RUN_ID'], os.environ['RELEASE_TAG']
+          if not re.fullmatch(r'[1-9][0-9]*', run_id) or not re.fullmatch(r'v\d+\.\d+\.\d+', tag):
+              raise ValueError('Invalid run ID or release tag')
+          repo = os.environ['GH_REPO']
+          run = json.loads(subprocess.check_output(['gh','api',f'repos/{repo}/actions/runs/{run_id}']))
+          if not (run['path'].split('@')[0] == '.github/workflows/build-font.yml'
+                  and run['head_repository']['full_name'] == repo
+                  and run['head_branch'] == 'main' and run['event'] in ('push','workflow_dispatch')
+                  and run['status'] == 'completed' and run['conclusion'] == 'success'
+                  and re.fullmatch(r'[0-9a-f]{40}', run['head_sha'])):
+              raise ValueError('Expected successful main-branch font build in this repository')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write('sha=' + run['head_sha'] + '\n')
+          PY
+      - name: Check out release verification tools only
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |
+            tools/native_contour
+            tools/prepare_release_assets.py
+          sparse-checkout-cone-mode: false
+      - name: Check out exact build source manifest and licenses only
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.source.outputs.sha }}
+          path: release-source
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |
+            /svg/manifest.json
+            /LICENSE-OFL.txt
+            /OFL-1.1.txt
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install fonttools==4.61.1
+      - name: Download normalized build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Sealie-SmallSeal-normalized
+          run-id: ${{ inputs.build_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: ${{ runner.temp }}/normalized-artifact
+      - name: Download Native Contour artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Sealie-NativeContour-Regular
+          run-id: ${{ inputs.build_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: ${{ runner.temp }}/native-artifact
+      - name: Verify and stage individual release assets
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          REVIEW_REASON: ${{ inputs.accept_native_review }}
+        run: |
+          python tools/prepare_release_assets.py \
+            --source-root release-source \
+            --normalized-dir "$RUNNER_TEMP/normalized-artifact/build" \
+            --native-dir "$RUNNER_TEMP/native-artifact/build/native-contour" \
+            --output "$RUNNER_TEMP/publish" \
+            --release-tag "$RELEASE_TAG" \
+            --accept-native-review "$REVIEW_REASON"
+      - name: Verify draft target and upload directly to Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          python - <<'PY'
+          import json, os, subprocess
+          repo, tag, sha = (os.environ[k] for k in ('GH_REPO','RELEASE_TAG','SOURCE_SHA'))
+          def gh(*args):
+              return json.loads(subprocess.check_output(['gh',*args]))
+          release = gh('release','view',tag,'--json','isDraft,targetCommitish,tagName')
+          if not release['isDraft'] or release['tagName'] != tag:
+              raise ValueError('Expected existing draft release')
+          refs = gh('api',f'repos/{repo}/git/matching-refs/tags/{tag}')
+          matches = [r for r in refs if r['ref'] == f'refs/tags/{tag}']
+          if matches:
+              obj = matches[0]['object']
+              while obj['type'] == 'tag':
+                  obj = gh('api',f"repos/{repo}/git/tags/{obj['sha']}")['object']
+              if obj['type'] != 'commit' or obj['sha'] != sha:
+                  raise ValueError('Release tag does not point to build source commit')
+          elif release['targetCommitish'] != sha:
+              raise ValueError('Draft release must target the exact build source SHA')
+          PY
+          gh release upload "$RELEASE_TAG" "$RUNNER_TEMP"/publish/* --clobber

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Stage both build routes for the existing verified draft-release upload workflow.
-Does not create commits, push, or publish. Run from the source checkout used for builds.
+"""Stage verified individual release assets directly; never create a Git payload.
+Run from the source checkout used for builds or supply --source-root.
 """
 import argparse
 import hashlib
@@ -11,14 +11,13 @@ import shutil
 import subprocess
 import tempfile
 
-from native_contour.build_regular import (STEM, sha, record, read_json, write_json, need,
+from native_contour.build_regular import (STEM, sha, read_json, write_json, need,
                                           source_codepoints, evaluate, font_identity)
 from fontTools.ttLib import TTFont
 
 ROOT = Path(__file__).resolve().parent.parent
 ORIGINAL = [f'{s}.ttf' for s in ('Light','Regular','Medium','SemiBold','Bold','Variable')] + ['Regular.woff','Variable.woff']
 NATIVE = [STEM+'.ttf',STEM+'.woff']
-CHUNK = 20*1024*1024
 
 
 def verify(path, row):
@@ -34,13 +33,13 @@ def verified_rows(base, rows):
     return result
 
 
-def stage(normalized, native, output, tag, reason=None):
+def stage(normalized, native, output, tag, reason=None, source_root=ROOT):
     normalized,native,output = (p.resolve() for p in (normalized,native,output))
-    need(not output.exists(), 'Payload output already exists')
+    need(not output.exists(), 'Release output already exists')
     need(re.fullmatch(r'v\d+\.\d+\.\d+',tag), 'Invalid release tag')
-    need(not output.is_relative_to(normalized) and not output.is_relative_to(native), 'Payload must be outside build artifact directories')
-    commit = subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
-    committed = subprocess.check_output(['git','show',f'{commit}:svg/manifest.json'],cwd=ROOT)
+    need(not normalized.is_relative_to(output) and not native.is_relative_to(output), 'Release output cannot contain build artifact directories')
+    commit = subprocess.check_output(['git','rev-parse','HEAD'],cwd=source_root,text=True).strip()
+    committed = subprocess.check_output(['git','show',f'{commit}:svg/manifest.json'],cwd=source_root)
     source_hash = hashlib.sha256(committed).hexdigest()
     cps = source_codepoints(json.loads(committed))
     original_manifest=normalized/'build-manifest.json'
@@ -51,8 +50,10 @@ def stage(normalized, native, output, tag, reason=None):
     need(prov['source_svg_manifest_sha256']==original['svg_manifest_sha256']==m['source_svg_manifest_sha256']==source_hash, 'Source SVG identity mismatch')
     need(prov['build_manifest_sha256']==sha(original_manifest), 'Normalized build manifest mismatch')
     need(original['glyph_count']==m['glyph_count']==len(cps), 'Wrong glyph count')
+    need(m['weight']==400 and m['pen_width']==30, 'Unexpected Native Contour profile')
     # Original artifact uploads only the release fonts and variable WOFFs, not every optional file.
     old_rows={r['name']:r for r in original['files']}
+    need(len(old_rows)==len(original['files']), 'Duplicate normalized asset entry')
     for n in ORIGINAL: verify(normalized/n,old_rows[n])
     new_rows=verified_rows(native,m['files'])
     need(set(new_rows)==set(NATIVE), 'Unexpected native font set')
@@ -70,33 +71,32 @@ def stage(normalized, native, output, tag, reason=None):
     # Preserve existing release names; native Regular is a separate family and asset.
     assets={f'Sealie-{n}':normalized/n for n in ORIGINAL}
     assets.update({n:native/n for n in NATIVE})
-    assets.update({n:ROOT/n for n in ('LICENSE-OFL.txt','OFL-1.1.txt')})
     output.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.sealie-release-',dir=output.parent) as tmp:
-        root=Path(tmp); payload=root/'payload'; payload.mkdir(); (payload/'parts').mkdir()
+        root=Path(tmp); payload=root/'assets'; payload.mkdir()
+        for n in ('LICENSE-OFL.txt','OFL-1.1.txt'):
+            license_path=root/n
+            license_path.write_bytes(subprocess.check_output(['git','show',f'{commit}:{n}'],cwd=source_root))
+            assets[n]=license_path
         evidence=root/'Sealie-NativeContour-build.json'
         write_json(evidence,{**m,'release_review':{'status':'accepted' if quality['status']=='needs-review' else 'not-required',
-                                                   'reason':reason or '', 'source_commit':commit,
+                                                   'reason':reason or '', 'source_commit':commit, 'release_tag':tag,
                                                    'native_manifest_sha256':sha(native/'native-build-manifest.json')}})
         assets[evidence.name]=evidence
         hashes=root/'font-hashes.json'
         write_json(hashes,{'schema_version':1,'source_svg_manifest_sha256':source_hash,'source_commit':commit,
                            'files':[dict(name=n,bytes=p.stat().st_size,sha256=sha(p)) for n,p in sorted(assets.items()) if n.endswith(('.ttf','.woff','.json'))]})
         assets[hashes.name]=hashes
-        entries=[]
         for n,p in sorted(assets.items()):
-            parts=[]; digest=hashlib.sha256(); size=0
-            with p.open('rb') as f:
-                for i,block in enumerate(iter(lambda:f.read(CHUNK),b'')):
-                    part=payload/'parts'/f'{n}.{i:04d}'
-                    part.write_bytes(block); parts.append(dict(file=part.relative_to(payload).as_posix(),bytes=len(block),sha256=hashlib.sha256(block).hexdigest()))
-                    digest.update(block);size+=len(block)
-            need(size>0,f'Empty release asset: {n}')
-            entries.append(dict(name=n,bytes=size,sha256=digest.hexdigest(),parts=parts))
-        write_json(payload/'asset-manifest.json',dict(schema_version=1,source_commit=commit,release_tag=tag,
-                         source_svg_manifest_sha256=source_hash,assets=entries))
+            need(p.is_file() and p.stat().st_size>0, f'Empty release asset: {n}')
+            if n.endswith(('.ttf','.woff')):
+                with p.open('rb') as f:
+                    need(f.read(4)==(b'wOFF' if n.endswith('.woff') else b'\x00\x01\x00\x00'), f'Invalid font format: {n}')
+            target=payload/n
+            shutil.copyfile(p,target)
+            need(sha(target)==sha(p), f'Copy integrity failure: {n}')
         payload.rename(output)
-    print(f'Staged {len(entries)} exact assets in {output}; no Git or release write performed.')
+    print(f'Staged {len(assets)} individual release assets in {output}; no Git or release write performed.')
 
 
 if __name__=='__main__':
@@ -106,4 +106,5 @@ if __name__=='__main__':
     p.add_argument('--output',type=Path,required=True)
     p.add_argument('--release-tag',required=True)
     p.add_argument('--accept-native-review',metavar='REASON',help='Record manual acceptance of this exact native build (not a global waiver)')
-    a=p.parse_args();stage(a.normalized_dir,a.native_dir,a.output,a.release_tag,a.accept_native_review)
+    p.add_argument('--source-root',type=Path,default=ROOT,help='Shallow checkout of the exact build source commit')
+    a=p.parse_args();stage(a.normalized_dir,a.native_dir,a.output,a.release_tag,a.accept_native_review,a.source_root.resolve())
