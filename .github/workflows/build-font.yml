@@ -33,16 +33,60 @@ jobs:
             build/normalized-build-provenance.json
             OFL-1.1.txt
             LICENSE-OFL.txt
-  native-static:
+  native-preprocess:
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
           cache: pip
-          cache-dependency-path: tools/native_contour/requirements.txt
+          cache-dependency-path: |
+            requirements.txt
+            tools/native_contour/requirements.txt
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libcairo2
+          python -m pip install -r tools/native_contour/requirements.txt -r requirements.txt
+      - name: Test Native tools and verify shared source
+        run: |
+          python -m unittest discover -s tools/native_contour/tests -v
+          python tools/sync_components.py --check
+      - name: Preprocess all SVGs once
+        run: |
+          python tools/native_contour/build_regular.py --svg-dir svg --output build/native-prepared --prepare-only
+          tar -cf build/native-prepared.tar -C build/native-prepared .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Sealie-NativeContour-prepared
+          overwrite: true
+          path: build/native-prepared.tar
+          if-no-files-found: error
+  native-weight:
+    needs: native-preprocess
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        weight: [300, 400, 500, 600, 700]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            /tools/
+            /svg/manifest.json
+            /requirements.txt
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            tools/native_contour/requirements.txt
       - name: Install isolated Native Contour dependencies
         run: |
           sudo apt-get update
@@ -60,17 +104,60 @@ jobs:
       - name: Verify FontForge Python and Stroke entrypoint
         run: |
           "$NATIVE_FONTFORGE" -lang=py -c 'import fontforge; assert hasattr(fontforge.layer(), "stroke"); print(fontforge.version())'
-      - name: Native Contour tests
-        run: python -m unittest discover -s tools/native_contour/tests -v
-      - name: Verify shared source and build five independent static weights
+      - uses: actions/download-artifact@v4
+        with:
+          name: Sealie-NativeContour-prepared
+          path: build/native-transfer
+      - name: Build and audit independent weight
+        env:
+          NATIVE_WEIGHT: ${{ matrix.weight }}
         run: |
-          python tools/sync_components.py --check
-          python tools/build_fonts.py --route native --svg-dir svg --output build --fontforge "$NATIVE_FONTFORGE"
+          mkdir -p build/native-prepared
+          tar -xf build/native-transfer/native-prepared.tar -C build/native-prepared
+          python tools/native_contour/build_regular.py --svg-dir svg --prepared-dir build/native-prepared --output build/native-weight --weight "$NATIVE_WEIGHT" --fontforge "$NATIVE_FONTFORGE"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: Sealie-NativeContour-static
+          name: Sealie-NativeContour-weight-${{ matrix.weight }}
+          overwrite: true
+          path: build/native-weight/
           if-no-files-found: warn
+  native-static:
+    needs: [native-preprocess, native-weight]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            /tools/
+            /svg/manifest.json
+            /LICENSE-OFL.txt
+            /OFL-1.1.txt
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install fonttools==4.61.1
+      - uses: actions/download-artifact@v4
+        with:
+          name: Sealie-NativeContour-prepared
+          path: build/native-transfer
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: Sealie-NativeContour-weight-*
+          path: build/native-weights
+          merge-multiple: false
+      - name: Verify and assemble all five weight artifacts
+        run: |
+          mkdir -p build/native-prepared
+          tar -xf build/native-transfer/native-prepared.tar -C build/native-prepared
+          python tools/native_contour/build_regular.py --svg-dir svg --prepared-dir build/native-prepared --assemble-from build/native-weights --output build/native-contour
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Sealie-NativeContour-static
+          overwrite: true
+          if-no-files-found: error
           path: |
             build/native-contour/*.ttf
             build/native-contour/*.woff

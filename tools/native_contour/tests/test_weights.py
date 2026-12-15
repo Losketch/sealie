@@ -90,7 +90,7 @@ class Weights(unittest.TestCase):
                     path=Path(args[3]);ext='.audit.csv' if 'audit_font.py' in args[1] else '.fill.csv'
                     for suffix in (ext,ext+'.json'): Path(str(path)+suffix).write_text('test')
             def woff(path,target,cps,weight): target.write_bytes(b'test')
-            with patch.object(build,'source_codepoints',return_value=[CP]), patch.object(build,'run',side_effect=command), patch.object(build,'normalize_metadata'), patch.object(build,'make_woff',side_effect=woff), patch.object(build,'evaluate',return_value={'status':'passed'}):
+            with patch.object(build,'source_codepoints',return_value=[CP]), patch.object(build,'run',side_effect=command), patch.object(build,'normalize_metadata'), patch.object(build,'make_woff',side_effect=woff), patch.object(build,'evaluate',return_value={'status':'passed'}), patch.object(build,'TTFont'), patch.object(build,'font_identity'):
                 build.build(svg,out,'fake-fontforge',tuple(PROFILES))
             self.assertEqual(sum('svg_preprocess.py' in a[1] for a in calls),1)
             self.assertEqual([int(a[a.index('--weight')+1]) for a in calls if a[0]=='fake-fontforge'],list(PROFILES))

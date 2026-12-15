@@ -7,6 +7,8 @@ import json
 import math
 from pathlib import Path
 import subprocess
+import shutil
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import sys
 
 from fontTools.ttLib import TTFont
@@ -153,44 +155,149 @@ def evaluate(bounds_path, fill_path, cps, derived_manifest=None, weight=None):
                 automatic_bounds_passed=bounds['passed'], automatic_fill_passed=fill['passed'])
 
 
-def build(svg, out, fontforge, weights=(400,)):
-    svg, out = svg.resolve(), out.resolve()
-    source_manifest = svg/'manifest.json'
-    cps = source_codepoints(read_json(source_manifest))
-    source_hash = sha(source_manifest)
-    commit = subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
+PREPROCESS_REPORTS = tuple('svg/'+n for n in (
+    'manifest.json','preprocess-report.json','preprocess-report.csv','preprocess-paths.csv'))
+ARTIFACT_PREFIX = 'Sealie-NativeContour-weight-'
+
+
+def source_identity(svg):
+    manifest = svg/'manifest.json'
+    return dict(source_commit=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),
+                source_svg_manifest_sha256=sha(manifest),
+                glyph_count=len(source_codepoints(read_json(manifest))))
+
+
+def verify_records(base, rows, names):
+    need(len(rows)==len(names) and {r['name'] for r in rows}==set(names), 'Unexpected or missing artifact files')
+    for r in rows:
+        p=base/r['name']
+        need(p.resolve().is_relative_to(base.resolve()) and p.is_file() and
+             p.stat().st_size==r['bytes'] and sha(p)==r['sha256'], f'Artifact identity mismatch: {p}')
+
+
+def prepare(svg, out):
+    identity=source_identity(svg)
     need(not out.exists(), 'Use a fresh output directory (preserve prior build evidence)')
     out.mkdir(parents=True)
-    derived = out/'svg'
+    derived=out/'svg'
     run([sys.executable,HERE/'tools/svg_preprocess.py','--input',svg,'--output',derived,'--tolerance','0.4'])
-    need(read_json(derived/'preprocess-report.json')['source_manifest_sha256']==source_hash, 'Preprocess provenance mismatch')
-    derived_hash = sha(derived/'manifest.json')
-    reports = [derived/n for n in ('manifest.json','preprocess-report.json','preprocess-report.csv','preprocess-paths.csv')]
-    files, profiles = [], []
-    for weight in weights:
-        style, width = profile(weight)
-        ttf, woff = out/(stem(weight)+'.ttf'), out/(stem(weight)+'.woff')
-        print(f'=== Native {style}: {weight}, pen {width} ===', flush=True)
-        run([fontforge,'-script',HERE/'svg_to_ttf.py',derived,ttf,'--font-name',FAMILY,'--weight',weight])
-        normalize_metadata(ttf, cps, weight)
-        bounds, fill = Path(str(ttf)+'.audit.csv'), Path(str(ttf)+'.fill.csv')
-        run([sys.executable,HERE/'tools/audit_font.py',derived,ttf,'--weight',weight],allowed=(0,2))
-        run([sys.executable,HERE/'tools/audit_fill.py',derived,ttf,'--weight',weight],allowed=(0,2))
-        quality = evaluate(bounds,fill,cps,derived/'manifest.json',weight)
-        make_woff(ttf,woff,cps,weight)
-        reports += [Path(str(ttf)+'.timings.csv'), bounds, Path(str(bounds)+'.json'), fill, Path(str(fill)+'.json')]
-        files += [record(p,out) for p in (ttf,woff)]
-        profiles.append(dict(weight=weight,style=style,pen_width=width,quality=quality))
-        need(sha(source_manifest)==source_hash and sha(derived/'manifest.json')==derived_hash, 'Source manifest changed during build')
-    status = 'blocked' if any(p['quality']['status']=='blocked' for p in profiles) else ('needs-review' if any(p['quality']['status']=='needs-review' for p in profiles) else 'passed')
-    result = dict(schema_version=2, toolkit_version='1.4.0', source_commit=commit,
-                  source_svg_manifest_sha256=source_hash, derived_svg_manifest_sha256=derived_hash,
-                  glyph_count=len(cps), family=FAMILY, profiles=profiles, status=status,
-                  metrics={'upm':1024,'ascent':800,'descent':224}, files=files,
-                  reports=[record(p,out) for p in reports])
+    need(read_json(derived/'preprocess-report.json')['source_manifest_sha256']==identity['source_svg_manifest_sha256'], 'Preprocess provenance mismatch')
+    need(source_identity(svg)==identity, 'Source manifest changed during preprocess')
+    cps=source_codepoints(read_json(svg/'manifest.json'))
+    need(source_codepoints(read_json(derived/'manifest.json'))==cps, 'Derived coverage mismatch')
+    result=dict(schema_version=1, **identity, derived_svg_manifest_sha256=sha(derived/'manifest.json'),
+                reports=[record(out/n,out) for n in PREPROCESS_REPORTS])
+    write_json(out/'native-prepared.json',result)
+    return result
+
+
+def load_prepared(svg, prepared):
+    m=read_json(prepared/'native-prepared.json')
+    need(m.get('schema_version')==1, 'Unknown preprocess manifest schema')
+    identity=source_identity(svg)
+    need(all(m.get(k)==v for k,v in identity.items()), 'Prepared input is from a different source commit or manifest')
+    verify_records(prepared,m['reports'],PREPROCESS_REPORTS)
+    derived=prepared/'svg'
+    need(m['derived_svg_manifest_sha256']==sha(derived/'manifest.json'), 'Derived manifest identity mismatch')
+    need(read_json(derived/'preprocess-report.json')['source_manifest_sha256']==identity['source_svg_manifest_sha256'], 'Preprocess provenance mismatch')
+    cps=source_codepoints(read_json(svg/'manifest.json'))
+    need(source_codepoints(read_json(derived/'manifest.json'))==cps, 'Derived coverage mismatch')
+    return m,cps
+
+
+def weight_names(weight):
+    prefix=stem(weight)+'.ttf'
+    return (prefix,stem(weight)+'.woff'), tuple(prefix+ext for ext in (
+        '.timings.csv','.audit.csv','.audit.csv.json','.fill.csv','.fill.csv.json'))
+
+
+def build_weight(svg, prepared, out, fontforge, weight):
+    m,cps=load_prepared(svg,prepared)
+    derived=prepared/'svg'
+    style,width=profile(weight)
+    files,reports=weight_names(weight)
+    out.mkdir(parents=True,exist_ok=True)
+    marker=out/f'weight-{weight}.json'
+    need(not marker.exists() and not any((out/n).exists() for n in (*files,*reports)), 'Weight output already exists')
+    ttf,woff=(out/n for n in files)
+    print(f'=== Native {style}: {weight}, pen {width} ===',flush=True)
+    run([fontforge,'-script',HERE/'svg_to_ttf.py',derived,ttf,'--font-name',FAMILY,'--weight',weight])
+    normalize_metadata(ttf,cps,weight)
+    bounds,fill=Path(str(ttf)+'.audit.csv'),Path(str(ttf)+'.fill.csv')
+    run([sys.executable,HERE/'tools/audit_font.py',derived,ttf,'--weight',weight],allowed=(0,2))
+    run([sys.executable,HERE/'tools/audit_fill.py',derived,ttf,'--weight',weight],allowed=(0,2))
+    quality=evaluate(bounds,fill,cps,derived/'manifest.json',weight)
+    make_woff(ttf,woff,cps,weight)
+    need(load_prepared(svg,prepared)[0]==m, 'Prepared manifest changed during build')
+    result=dict(schema_version=1, prepared_manifest_sha256=sha(prepared/'native-prepared.json'),
+                profile=dict(weight=weight,style=style,pen_width=width,quality=quality),
+                files=[record(out/n,out) for n in files], reports=[record(out/n,out) for n in reports])
+    write_json(marker,result)
+    need(quality['status']!='blocked', f'Critical fill screening flags for {weight}: inspect artifact; release blocked')
+    return result
+
+
+def finish(svg, prepared, out, weight_dirs):
+    m,cps=load_prepared(svg,prepared)
+    prepared_hash=sha(prepared/'native-prepared.json')
+    weights=tuple(weight_dirs)
+    need(weights and set(weights)<=set(PROFILES), 'Invalid weight selection')
+    need(not (out/'native-build-manifest.json').exists(), 'Final manifest already exists')
+    files,reports,profiles=[],list(m['reports']),[]
+    inputs=[(prepared,r) for r in reports]
+    for weight in sorted(weights):
+        folder=weight_dirs[weight]
+        part=read_json(folder/f'weight-{weight}.json')
+        need(part.get('schema_version')==1 and part['prepared_manifest_sha256']==prepared_hash, 'Weight artifact preprocess identity mismatch')
+        p=part['profile']
+        need(p['weight']==weight and (p['style'],p['pen_width'])==profile(weight), 'Weight artifact profile mismatch')
+        fn,rn=weight_names(weight)
+        verify_records(folder,part['files'],fn)
+        verify_records(folder,part['reports'],rn)
+        quality=evaluate(folder/rn[1],folder/rn[3],cps,prepared/'svg/manifest.json',weight)
+        need(quality==p['quality'] and quality['status'] in ('passed','needs-review'), 'Weight artifact quality gate failed')
+        # Cross-check actual font identity as well as the per-weight report/hash list.
+        # Full TTF/WOFF byte-table parity is checked during build and again at release.
+        for name in fn:
+            with TTFont(folder/name) as font:
+                font_identity(font,cps,weight)
+        profiles.append(p)
+        files.extend(part['files']); reports.extend(part['reports'])
+        inputs.extend((folder,r) for r in (*part['files'],*part['reports']))
+    for folder,r in inputs:
+        src,dst=folder/r['name'],out/r['name']
+        if src.resolve()!=dst.resolve():
+            need(not dst.exists(), f'Output collision: {dst}')
+            dst.parent.mkdir(parents=True,exist_ok=True)
+            shutil.copyfile(src,dst)
+            need(sha(dst)==r['sha256'], f'Copy integrity failure: {dst}')
+    status='needs-review' if any(p['quality']['status']=='needs-review' for p in profiles) else 'passed'
+    result=dict(schema_version=2,toolkit_version='1.4.0',source_commit=m['source_commit'],
+                source_svg_manifest_sha256=m['source_svg_manifest_sha256'],derived_svg_manifest_sha256=m['derived_svg_manifest_sha256'],
+                glyph_count=len(cps),family=FAMILY,profiles=profiles,status=status,
+                metrics={'upm':1024,'ascent':800,'descent':224},files=files,reports=reports)
     write_json(out/'native-build-manifest.json',result)
     print(json.dumps(profiles,indent=2))
-    need(status!='blocked','Critical fill screening flags: inspect artifact; release blocked')
+    return result
+
+
+def build(svg, out, fontforge, weights=(400,), workers=1):
+    svg,out=svg.resolve(),out.resolve()
+    weights=tuple(weights)
+    need(weights and len(set(weights))==len(weights) and set(weights)<=set(PROFILES), 'Invalid weight selection')
+    need(1<=workers<=5,'workers must be between 1 and 5')
+    prepare(svg,out)
+    # Threads only supervise independent external FontForge/Python processes;
+    # they do not run multiple FontForge engines in one interpreter.
+    with ThreadPoolExecutor(max_workers=min(workers,len(weights))) as pool:
+        futures={pool.submit(build_weight,svg,out,out,fontforge,w):w for w in weights}
+        failures=[]
+        for future in as_completed(futures):
+            try: future.result()
+            except Exception as exc:
+                failures.append((futures[future],str(exc)))
+        need(not failures, f'Native weight failures (no final manifest): {failures}')
+    return finish(svg,out,out,{w:out for w in weights})
 
 
 if __name__=='__main__':
@@ -198,7 +305,25 @@ if __name__=='__main__':
     p.add_argument('--svg-dir',type=Path,default=ROOT/'svg')
     p.add_argument('--output',type=Path,default=ROOT/'build/native-contour')
     p.add_argument('--fontforge',default='fontforge',help='FontForge executable or extracted AppRun')
+    p.add_argument('--workers',type=int,choices=range(1,6),default=2,help='Maximum independent local weight processes')
     group=p.add_mutually_exclusive_group()
-    group.add_argument('--weight',type=int,choices=tuple(PROFILES),default=400)
+    group.add_argument('--weight',type=int,choices=tuple(PROFILES))
     group.add_argument('--all-weights',action='store_true')
-    a=p.parse_args(); build(a.svg_dir,a.output,a.fontforge,tuple(PROFILES) if a.all_weights else (a.weight,))
+    stage=p.add_mutually_exclusive_group()
+    stage.add_argument('--prepare-only',action='store_true')
+    stage.add_argument('--assemble-from',type=Path,help='Directory of all five downloaded weight artifacts')
+    p.add_argument('--prepared-dir',type=Path,help='Reuse exact prepared SVG directory for one weight or final assembly')
+    a=p.parse_args(); svg,out=a.svg_dir.resolve(),a.output.resolve()
+    if a.prepare_only:
+        if a.prepared_dir or a.weight or a.all_weights: p.error('--prepare-only does not accept a prepared directory or weight selection')
+        prepare(svg,out)
+    elif a.assemble_from:
+        if not a.prepared_dir or a.weight or a.all_weights: p.error('--assemble-from requires --prepared-dir and all five weights')
+        need(not out.exists(),'Use a fresh assembly output directory')
+        finish(svg,a.prepared_dir.resolve(),out,{w:a.assemble_from.resolve()/(ARTIFACT_PREFIX+str(w)) for w in PROFILES})
+    elif a.prepared_dir:
+        if a.weight is None: p.error('--prepared-dir requires an explicit --weight')
+        need(not out.exists(),'Use a fresh weight output directory')
+        build_weight(svg,a.prepared_dir.resolve(),out,a.fontforge,a.weight)
+    else:
+        build(svg,out,a.fontforge,tuple(PROFILES) if a.all_weights else (a.weight or 400,),a.workers)

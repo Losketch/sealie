@@ -16,6 +16,7 @@ def main():
     p.add_argument('--svg-dir',type=Path,default=ROOT/'svg')
     p.add_argument('--output',type=Path,default=ROOT/'build')
     p.add_argument('--workers',type=int,default=2)
+    p.add_argument('--native-workers',type=int,choices=range(1,6),default=2,help='Maximum parallel Native weight builds')
     p.add_argument('--woff2',action='store_true',help='Original normalized route only')
     p.add_argument('--fontforge',default='fontforge')
     a = p.parse_args()
@@ -37,7 +38,7 @@ def main():
         marker.write_text(json.dumps(dict(source_commit=commit,source_svg_manifest_sha256=digest,
                                          build_manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest()),indent=2)+'\n',encoding='utf-8')
     if a.route in ('all','native'):
-        run('native_contour/build_regular.py','--svg-dir',svg,'--output',out/'native-contour','--fontforge',a.fontforge,'--all-weights')
+        run('native_contour/build_regular.py','--svg-dir',svg,'--output',out/'native-contour','--fontforge',a.fontforge,'--all-weights','--workers',a.native_workers)
 
 
 if __name__=='__main__':
