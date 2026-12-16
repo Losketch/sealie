@@ -2,6 +2,7 @@
 from pathlib import Path
 import contextlib
 import io
+import json
 import shutil
 import sys
 import tempfile
@@ -23,7 +24,7 @@ class Scheduler(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp); lock=threading.Lock(); barrier=threading.Barrier(2)
             active=peak=0; started=[]
-            def worker(svg, prepared, out, ff, weight):
+            def worker(svg, prepared, out, ff, weight, **kwargs):
                 nonlocal active,peak
                 with lock:
                     active+=1;peak=max(peak,active);started.append(weight)
@@ -39,7 +40,7 @@ class Scheduler(unittest.TestCase):
     def test_failure_never_finalizes_and_siblings_finish(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);completed=[];lock=threading.Lock()
-            def worker(svg, prepared, out, ff, weight):
+            def worker(svg, prepared, out, ff, weight, **kwargs):
                 with lock: completed.append(weight)
                 if weight==400: raise ValueError('fixture failure')
             with patch.object(build,'prepare'),patch.object(build,'build_weight',side_effect=worker),patch.object(build,'finish') as finish:
@@ -68,16 +69,24 @@ class MatrixAssembly(unittest.TestCase):
         def fake_ff(command,allowed=(0,)):
             args=list(map(str,command))
             if args[0]!='fake-fontforge': return actual_run(command,allowed)
-            w=int(args[args.index('--weight')+1]);style,width=build.profile(w);target=Path(args[4])
-            fb=FontBuilder(1024,isTTF=True);fb.setupGlyphOrder(['.notdef','g']);fb.setupCharacterMap({CP:'g'})
-            x0,y0,x1,y1=map(round,source_bounds(SVG,CP,width))
-            pen=TTGlyphPen(None);pen.moveTo((x0,y0));pen.lineTo((x1,y0));pen.lineTo((x1,y1));pen.lineTo((x0,y1));pen.closePath()
-            fb.setupGlyf({'.notdef':TTGlyphPen(None).glyph(),'g':pen.glyph()});fb.setupHorizontalMetrics({'.notdef':(1024,0),'g':(1024,x0)})
-            fb.setupHorizontalHeader(ascent=800,descent=-224,lineGap=0)
-            fb.setupNameTable({'familyName':'Fixture','styleName':style,'psName':'Fixture-'+style})
-            fb.setupOS2(version=4,sTypoAscender=800,sTypoDescender=-224,sTypoLineGap=0,usWinAscent=800,usWinDescent=224,usWeightClass=w,fsSelection=128)
-            fb.setupPost();fb.save(target);Path(str(target)+'.timings.csv').write_text('synthetic timing\n')
-            return 0
+            script=Path(args[2]).name
+            if script=='svg_to_ttf.py':
+                target=Path(args[4]);target.write_bytes(b'synthetic sfd')
+                Path(str(target)+'.timings.csv').write_text('glyph,import_s,status\nU+3D000,0.01,OK\n')
+                return 0
+            if script=='merge_sfd.py':
+                w=int(json.loads(Path(args[3]).read_text())['weight']) if 'weight' in json.loads(Path(args[3]).read_text()) else 400
+                style,width=build.profile(w);target=Path(args[4])
+                fb=FontBuilder(1024,isTTF=True);fb.setupGlyphOrder(['.notdef','g']);fb.setupCharacterMap({CP:'g'})
+                x0,y0,x1,y1=map(round,source_bounds(SVG,CP,width))
+                pen=TTGlyphPen(None);pen.moveTo((x0,y0));pen.lineTo((x1,y0));pen.lineTo((x1,y1));pen.lineTo((x0,y1));pen.closePath()
+                fb.setupGlyf({'.notdef':TTGlyphPen(None).glyph(),'g':pen.glyph()});fb.setupHorizontalMetrics({'.notdef':(1024,0),'g':(1024,x0)})
+                fb.setupHorizontalHeader(ascent=800,descent=-224,lineGap=0)
+                fb.setupNameTable({'familyName':'Fixture','styleName':style,'psName':'Fixture-'+style})
+                fb.setupOS2(version=4,sTypoAscender=800,sTypoDescender=-224,sTypoLineGap=0,usWinAscent=800,usWinDescent=224,usWeightClass=w,fsSelection=128)
+                fb.setupPost();fb.save(target)
+                return 0
+            raise AssertionError(f'Unexpected fake FontForge script: {script}')
         with patch.object(build,'source_codepoints',return_value=[CP]),patch.object(build,'run',side_effect=fake_ff),contextlib.redirect_stdout(io.StringIO()):
             build.prepare(cls.svg,cls.prepared)
             for w in build.PROFILES: build.build_weight(cls.svg,cls.prepared,cls.weights/(build.ARTIFACT_PREFIX+str(w)),'fake-fontforge',w)
@@ -96,7 +105,7 @@ class MatrixAssembly(unittest.TestCase):
     def test_real_audit_and_font_artifact_assembly(self):
         m=self.finish();self.assertEqual([p['weight'] for p in m['profiles']],list(build.PROFILES))
         self.assertEqual(len(m['files']),10);self.assertEqual(len(m['reports']),29)
-        self.assertEqual(m['schema_version'],2);self.assertEqual(build.read_json(self.out/'native-build-manifest.json'),m)
+        self.assertEqual(m['schema_version'],2);self.assertEqual([r['weight'] for r in m['glyph_parallelism']],list(build.PROFILES));self.assertEqual(build.read_json(self.out/'native-build-manifest.json'),m)
         for row in m['files']+m['reports']: self.assertEqual(build.sha(self.out/row['name']),row['sha256'])
         self.assertFalse((self.out/'svg/U3D000.svg').exists())
 

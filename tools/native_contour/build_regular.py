@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import shutil
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import statistics
 import sys
 
 from fontTools.ttLib import TTFont
@@ -18,6 +19,7 @@ ROOT = HERE.parents[1]
 FAMILY = 'Sealie Native Contour'
 sys.path.insert(0, str(HERE/'tools'))
 from weight_profiles import PROFILES, profile
+from sealie_bounds import selected_sources
 
 
 def stem(weight):
@@ -89,7 +91,7 @@ def normalize_metadata(path, cps, weight=400):
                            1:legacy_family, 2:legacy_style, 4:FAMILY+' '+style,
                            6:ps, 13:'Licensed under the SIL Open Font License, Version 1.1.',
                            14:'https://openfontlicense.org/', 16:FAMILY, 17:style,
-                           3:ps+';NativeContour-1.4.0;'+style}.items():
+                           3:ps+';NativeContour-1.5.0;'+style}.items():
             for name in list(font['name'].names):
                 if name.nameID == nid:
                     font['name'].setName(value, nid, name.platformID, name.platEncID, name.langID)
@@ -211,7 +213,133 @@ def weight_names(weight):
         '.timings.csv','.audit.csv','.audit.csv.json','.fill.csv','.fill.csv.json'))
 
 
-def build_weight(svg, prepared, out, fontforge, weight):
+
+
+def timing_estimates(svg, cps, history_path=None):
+    """Estimate per-glyph work from prior import timings, falling back to SVG size."""
+    sources, _ = selected_sources(svg, 0, cps)
+    sizes = {cp: max(1, path.stat().st_size) for cp, path, _ in sources}
+    history = {}
+    if history_path is not None and Path(history_path).is_file():
+        with Path(history_path).open(encoding='utf-8-sig', newline='') as stream:
+            for row in csv.DictReader(stream):
+                try:
+                    cp = int(row['glyph'].removeprefix('U+'), 16)
+                    value = float(row['import_s'])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if cp in sizes and math.isfinite(value) and value > 0:
+                    history[cp] = value
+    if history:
+        ratio = statistics.median(history.values()) / statistics.median(sizes[cp] for cp in history)
+    else:
+        ratio = 1.0
+    return {cp: history.get(cp, sizes[cp] * ratio) for cp in cps}
+
+
+def partition_glyphs(svg, cps, shard_count, history_path=None):
+    """Balance contiguous Unicode ranges by estimated work, preserving GID order."""
+    need(cps == sorted(set(cps)), 'Codepoints must be unique and sorted before sharding')
+    need(1 <= shard_count <= len(cps), 'glyph-shards must be between 1 and the selected glyph count')
+    estimates = timing_estimates(svg, cps, history_path)
+    result, loads = [], []
+    offset = 0
+    remaining_load = sum(estimates.values())
+    for shard_index in range(shard_count):
+        remaining_shards = shard_count - shard_index
+        if remaining_shards == 1:
+            group = cps[offset:]
+            load = sum(estimates[cp] for cp in group)
+            offset = len(cps)
+        else:
+            target = remaining_load / remaining_shards
+            group, load = [], 0.0
+            max_take = len(cps) - offset - (remaining_shards - 1)
+            while len(group) < max_take:
+                cp = cps[offset]
+                cost = estimates[cp]
+                if group and abs(load - target) <= abs(load + cost - target):
+                    break
+                group.append(cp)
+                load += cost
+                offset += 1
+                if load >= target:
+                    break
+        need(group, 'Glyph shard partition contains an empty shard')
+        result.append(group)
+        loads.append(round(load, 6))
+        remaining_load -= load
+    flattened = [cp for shard in result for cp in shard]
+    need(len(flattened) == len(cps) and flattened == cps,
+         'Glyph shard partition is incomplete, overlapping or out of Unicode order')
+    return result, loads
+
+
+def combine_shard_timings(paths, target, expected_cps, *, require_complete=True):
+    """Combine shard timing CSVs in Unicode order and reject duplicate/missing rows."""
+    rows = []
+    fields = None
+    for path in paths:
+        if not path.is_file():
+            continue
+        with path.open(encoding='utf-8-sig', newline='') as stream:
+            reader = csv.DictReader(stream)
+            if fields is None:
+                fields = reader.fieldnames
+            elif reader.fieldnames != fields:
+                raise ValueError(f'Inconsistent shard timing columns: {path}')
+            rows.extend(reader)
+    fields = fields or ['glyph']
+    codepoints = []
+    for row in rows:
+        try:
+            codepoints.append(int(row['glyph'].removeprefix('U+'), 16))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f'Invalid glyph row in shard timing report: {row}') from exc
+    need(len(codepoints) == len(set(codepoints)), 'Duplicate glyphs in shard timing reports')
+    if require_complete:
+        need(set(codepoints) == set(expected_cps),
+             f'Incomplete shard timings: missing={sorted(set(expected_cps)-set(codepoints))[:12]}')
+    if rows:
+        rows.sort(key=lambda row: int(row['glyph'].removeprefix('U+'), 16))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temp = target.with_suffix(target.suffix + '.tmp')
+        with temp.open('w', encoding='utf-8-sig', newline='') as stream:
+            writer = csv.DictWriter(stream, fieldnames=fields, extrasaction='ignore')
+            writer.writeheader()
+            writer.writerows(rows)
+        temp.replace(target)
+    return rows, codepoints
+
+
+def run_glyph_shard(fontforge, derived, sfd_path, selection_path, weight, label):
+    return run([fontforge, '-script', HERE/'svg_to_ttf.py', derived, sfd_path,
+                '--font-name', FAMILY, '--weight', weight,
+                '--selection-file', selection_path, '--save-sfd', '--trace-imports',
+                '--shard-label', label])
+
+
+def merge_glyph_shards(fontforge, manifest_path, output_ttf):
+    return run([fontforge, '-script', HERE/'merge_sfd.py', manifest_path, output_ttf])
+
+
+def run_shard_jobs(items, workers, worker):
+    """Run independent shard workers with a hard process-concurrency ceiling."""
+    need(items and 1 <= workers <= 8 and workers <= len(items),
+         'Invalid glyph shard worker configuration')
+    failures=[]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures={pool.submit(worker,item):item for item in items}
+        for future in as_completed(futures):
+            item=futures[future]
+            try:
+                future.result()
+            except Exception as exc:
+                failures.append(dict(shard=item['index'],codepoints=item['codepoints'],error=str(exc)))
+    return sorted(failures,key=lambda row:row['shard'])
+
+
+def build_weight(svg, prepared, out, fontforge, weight, glyph_workers=1, glyph_shards=None, timing_history_dir=None):
     m,cps=load_prepared(svg,prepared)
     derived=prepared/'svg'
     style,width=profile(weight)
@@ -219,9 +347,73 @@ def build_weight(svg, prepared, out, fontforge, weight):
     out.mkdir(parents=True,exist_ok=True)
     marker=out/f'weight-{weight}.json'
     need(not marker.exists() and not any((out/n).exists() for n in (*files,*reports)), 'Weight output already exists')
+    need(1 <= glyph_workers <= 8, 'glyph-workers must be between 1 and 8')
+    if glyph_shards is None:
+        glyph_shards=max(1,glyph_workers*2)
+    need(1 <= glyph_shards <= 64 and glyph_workers <= glyph_shards,
+         'glyph-shards must be between glyph-workers and 64')
     ttf,woff=(out/n for n in files)
-    print(f'=== Native {style}: {weight}, pen {width} ===',flush=True)
-    run([fontforge,'-script',HERE/'svg_to_ttf.py',derived,ttf,'--font-name',FAMILY,'--weight',weight])
+    shard_root=out/'shards'/f'weight-{weight}'
+    need(not shard_root.exists(), f'Shard output already exists: {shard_root}')
+    shard_root.mkdir(parents=True)
+    history_path=(Path(timing_history_dir)/f'weight-{weight}.csv'
+                  if timing_history_dir is not None else None)
+    assignments,loads=partition_glyphs(derived,cps,min(glyph_shards,len(cps)),history_path)
+    shard_rows=[]
+    for index,codepoints in enumerate(assignments):
+        selection=shard_root/f'shard-{index:03d}.selection.json'
+        sfd=shard_root/f'shard-{index:03d}.sfd'
+        timing=Path(str(sfd)+'.timings.csv')
+        write_json(selection,dict(schema_version=1,weight=weight,shard=index,
+                                  codepoints=codepoints))
+        shard_rows.append(dict(index=index,codepoints=codepoints,
+                               selection=selection.name,sfd=sfd.name,
+                               timing=timing.name,estimated_load=loads[index]))
+    plan=dict(schema_version=1,weight=weight,style=style,pen_width=width,
+              prepared_manifest_sha256=sha(prepared/'native-prepared.json'),
+              algorithm='contiguous-weighted-history-or-svg-size',glyph_count=len(cps),
+              glyph_workers=glyph_workers,glyph_shards=len(assignments),shards=shard_rows)
+    plan_path=shard_root/'shard-plan.json'
+    write_json(plan_path,plan)
+    print(f'=== Native {style}: {weight}, pen {width}; '
+          f'{len(assignments)} glyph shards / {glyph_workers} FontForge workers ===',flush=True)
+
+    def run_one_shard(item):
+        return run_glyph_shard(fontforge,derived,shard_root/item['sfd'],
+                               shard_root/item['selection'],weight,
+                               f'{style} shard {item["index"]+1}/{len(assignments)}')
+    failures=run_shard_jobs(shard_rows,min(glyph_workers,len(shard_rows)),run_one_shard)
+
+    timing_paths=[shard_root/item['timing'] for item in shard_rows]
+    combined_rows,combined_cps=combine_shard_timings(
+        timing_paths,Path(str(ttf)+'.timings.csv'),cps,require_complete=not failures)
+    if failures:
+        write_json(shard_root/'shard-failures.json',dict(failures=failures,
+                   completed_glyphs=len(combined_rows),expected_glyphs=len(cps)))
+        for item in shard_rows:
+            (shard_root/item['sfd']).unlink(missing_ok=True)
+        raise ValueError(f'FontForge glyph shard failures for {style}: {failures}')
+    need(len(combined_rows)==len(cps) and set(combined_cps)==set(cps),
+         'Shard timing coverage does not match the prepared SVG manifest')
+
+    merge_manifest=shard_root/'merge-manifest.json'
+    write_json(merge_manifest,dict(schema_version=1,weight=weight,
+                expected_codepoints=cps,
+                shards=[dict(sfd=item['sfd'],codepoints=item['codepoints']) for item in shard_rows]))
+    try:
+        merge_glyph_shards(fontforge,merge_manifest,ttf)
+    finally:
+        # SFD files are large intermediates. Keep the selection, plan and per-shard
+        # timings for diagnosis, but do not retain every intermediate font in Artifacts.
+        for item in shard_rows:
+            (shard_root/item['sfd']).unlink(missing_ok=True)
+
+    if history_path is not None:
+        history_path.parent.mkdir(parents=True,exist_ok=True)
+        temp=history_path.with_suffix(history_path.suffix+'.tmp')
+        shutil.copyfile(Path(str(ttf)+'.timings.csv'),temp)
+        temp.replace(history_path)
+
     normalize_metadata(ttf,cps,weight)
     bounds,fill=Path(str(ttf)+'.audit.csv'),Path(str(ttf)+'.fill.csv')
     run([sys.executable,HERE/'tools/audit_font.py',derived,ttf,'--weight',weight],allowed=(0,2))
@@ -231,6 +423,8 @@ def build_weight(svg, prepared, out, fontforge, weight):
     need(load_prepared(svg,prepared)[0]==m, 'Prepared manifest changed during build')
     result=dict(schema_version=1, prepared_manifest_sha256=sha(prepared/'native-prepared.json'),
                 profile=dict(weight=weight,style=style,pen_width=width,quality=quality),
+                glyph_parallelism=dict(workers=glyph_workers,shards=len(assignments),
+                                       algorithm=plan['algorithm']),
                 files=[record(out/n,out) for n in files], reports=[record(out/n,out) for n in reports])
     write_json(marker,result)
     need(quality['status']!='blocked', f'Critical fill screening flags for {weight}: inspect artifact; release blocked')
@@ -243,7 +437,7 @@ def finish(svg, prepared, out, weight_dirs):
     weights=tuple(weight_dirs)
     need(weights and set(weights)<=set(PROFILES), 'Invalid weight selection')
     need(not (out/'native-build-manifest.json').exists(), 'Final manifest already exists')
-    files,reports,profiles=[],list(m['reports']),[]
+    files,reports,profiles,parallelism=[],list(m['reports']),[],[]
     inputs=[(prepared,r) for r in reports]
     for weight in sorted(weights):
         folder=weight_dirs[weight]
@@ -262,6 +456,11 @@ def finish(svg, prepared, out, weight_dirs):
             with TTFont(folder/name) as font:
                 font_identity(font,cps,weight)
         profiles.append(p)
+        gp=part.get('glyph_parallelism',{})
+        need(1 <= gp.get('workers',0) <= 8 and gp.get('workers',0) <= gp.get('shards',0) <= 64,
+             'Invalid glyph parallelism provenance')
+        need(gp.get('algorithm')=='contiguous-weighted-history-or-svg-size', 'Unknown glyph shard assignment algorithm')
+        parallelism.append(dict(weight=weight,**gp))
         files.extend(part['files']); reports.extend(part['reports'])
         inputs.extend((folder,r) for r in (*part['files'],*part['reports']))
     for folder,r in inputs:
@@ -272,25 +471,28 @@ def finish(svg, prepared, out, weight_dirs):
             shutil.copyfile(src,dst)
             need(sha(dst)==r['sha256'], f'Copy integrity failure: {dst}')
     status='needs-review' if any(p['quality']['status']=='needs-review' for p in profiles) else 'passed'
-    result=dict(schema_version=2,toolkit_version='1.4.0',source_commit=m['source_commit'],
+    result=dict(schema_version=2,toolkit_version='1.5.0',source_commit=m['source_commit'],
                 source_svg_manifest_sha256=m['source_svg_manifest_sha256'],derived_svg_manifest_sha256=m['derived_svg_manifest_sha256'],
-                glyph_count=len(cps),family=FAMILY,profiles=profiles,status=status,
+                glyph_count=len(cps),family=FAMILY,profiles=profiles,glyph_parallelism=parallelism,status=status,
                 metrics={'upm':1024,'ascent':800,'descent':224},files=files,reports=reports)
     write_json(out/'native-build-manifest.json',result)
     print(json.dumps(profiles,indent=2))
     return result
 
 
-def build(svg, out, fontforge, weights=(400,), workers=1):
+def build(svg, out, fontforge, weights=(400,), workers=1, glyph_workers=1, glyph_shards=None, timing_history_dir=None):
     svg,out=svg.resolve(),out.resolve()
     weights=tuple(weights)
     need(weights and len(set(weights))==len(weights) and set(weights)<=set(PROFILES), 'Invalid weight selection')
     need(1<=workers<=5,'workers must be between 1 and 5')
+    need(1<=glyph_workers<=8,'glyph-workers must be between 1 and 8')
     prepare(svg,out)
     # Threads only supervise independent external FontForge/Python processes;
     # they do not run multiple FontForge engines in one interpreter.
     with ThreadPoolExecutor(max_workers=min(workers,len(weights))) as pool:
-        futures={pool.submit(build_weight,svg,out,out,fontforge,w):w for w in weights}
+        futures={pool.submit(build_weight,svg,out,out,fontforge,w,
+                              glyph_workers=glyph_workers,glyph_shards=glyph_shards,
+                              timing_history_dir=timing_history_dir):w for w in weights}
         failures=[]
         for future in as_completed(futures):
             try: future.result()
@@ -306,6 +508,9 @@ if __name__=='__main__':
     p.add_argument('--output',type=Path,default=ROOT/'build/native-contour')
     p.add_argument('--fontforge',default='fontforge',help='FontForge executable or extracted AppRun')
     p.add_argument('--workers',type=int,choices=range(1,6),default=2,help='Maximum independent local weight processes')
+    p.add_argument('--glyph-workers',type=int,choices=range(1,9),default=2,help='Maximum FontForge processes per weight')
+    p.add_argument('--glyph-shards',type=int,choices=range(1,65),help='Number of glyph shards (default: 2 per FontForge worker)')
+    p.add_argument('--timing-history-dir',type=Path,default=ROOT/'build/.native-contour-timing-history',help='Optional persistent directory for prior per-glyph timings')
     group=p.add_mutually_exclusive_group()
     group.add_argument('--weight',type=int,choices=tuple(PROFILES))
     group.add_argument('--all-weights',action='store_true')
@@ -324,6 +529,6 @@ if __name__=='__main__':
     elif a.prepared_dir:
         if a.weight is None: p.error('--prepared-dir requires an explicit --weight')
         need(not out.exists(),'Use a fresh weight output directory')
-        build_weight(svg,a.prepared_dir.resolve(),out,a.fontforge,a.weight)
+        build_weight(svg,a.prepared_dir.resolve(),out,a.fontforge,a.weight,a.glyph_workers,a.glyph_shards,a.timing_history_dir)
     else:
-        build(svg,out,a.fontforge,tuple(PROFILES) if a.all_weights else (a.weight or 400,),a.workers)
+        build(svg,out,a.fontforge,tuple(PROFILES) if a.all_weights else (a.weight or 400,),a.workers,a.glyph_workers,a.glyph_shards,a.timing_history_dir)

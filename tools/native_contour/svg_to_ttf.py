@@ -21,7 +21,7 @@ from native_stroke import parse_strokes, build_layer
 
 from weight_profiles import PROFILES, profile
 
-VERSION = '1.4.0'
+VERSION = '1.5.0'
 
 
 def import_modes(accuracy=1.0, retry=True, simplify=True):
@@ -105,9 +105,36 @@ FIELDS = ['glyph','file','size_bytes','create_s','import_s','width_s','total_s',
           'svg_sha256','weight','pen_width','status','error','attempts_json']
 
 
+
+def selection_codepoints(path):
+    selection = json.loads(Path(path).read_text(encoding='utf-8-sig'))
+    values = selection.get('codepoints') if isinstance(selection, dict) else None
+    if not isinstance(values, list) or not values:
+        raise ValueError('Selection file must contain a non-empty codepoints array')
+    selected = []
+    for value in values:
+        if isinstance(value, str):
+            token = value.strip().upper()
+            if token.startswith('U+'):
+                token = token[2:]
+            selected.append(int(token, 16))
+        else:
+            selected.append(int(value))
+    if any(cp < 0 or cp > 0x10FFFF for cp in selected):
+        raise ValueError('Selection contains an invalid Unicode codepoint')
+    if len(set(selected)) != len(selected) or selected != sorted(selected):
+        raise ValueError('Selection codepoints must be unique and sorted')
+    return selected
+
 def build(args):
     import fontforge
-    sources, available = selected_sources(args.svg_dir, args.limit, args.codepoint)
+    if args.selection_file:
+        if args.limit or args.codepoint:
+            raise ValueError('--selection-file cannot be combined with --limit or --codepoint')
+        selected = selection_codepoints(args.selection_file)
+        sources, available = selected_sources(args.svg_dir, 0, selected)
+    else:
+        sources, available = selected_sources(args.svg_dir, args.limit, args.codepoint)
     # Validate inputs before allocating the FontForge font. Never process a stale manifest.
     refs = []
     for cp,p,row in sources:
@@ -120,8 +147,9 @@ def build(args):
     if not refs:
         raise ValueError('No selected SVGs')
     output = args.output_ttf.resolve()
-    if output.suffix.lower() != '.ttf':
-        raise ValueError('Expected .ttf output')
+    expected_suffix = '.sfd' if args.save_sfd else '.ttf'
+    if output.suffix.lower() != expected_suffix:
+        raise ValueError(f'Expected {expected_suffix} output')
     if output.exists() and not args.overwrite:
         raise ValueError('Output exists; use --overwrite or choose another filename')
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -132,7 +160,8 @@ def build(args):
     start = time.perf_counter()
     records = []
     failed = []
-    print(f'SVG directory: {args.svg_dir.resolve()}\nFound {available} SVG files\n本次处理: {len(refs)} / {available}', flush=True)
+    label = f'[{args.shard_label}] ' if args.shard_label else ''
+    print(f'{label}SVG directory: {args.svg_dir.resolve()}\n{label}Found {available} SVG files\n{label}本次处理: {len(refs)} / {available}', flush=True)
     try:
         configure_font(font,args.font_name,args.weight)
         with report.open('w',encoding='utf-8-sig',newline='') as f:
@@ -145,7 +174,7 @@ def build(args):
                 glyph = None
                 try:
                     if args.trace_imports or args.trace_strokes:
-                        print(f'BEGIN {path.name}',flush=True)
+                        print(f'{label}BEGIN {path.name}',flush=True)
                     glyph = font.createChar(cp)
                     t1 = time.perf_counter()
                     row['create_s'] = t1-t0
@@ -168,27 +197,27 @@ def build(args):
                     row.update(zip(('xmin','ymin','xmax','ymax'),actual))
                     records.append(row)
                     if len(attempts)>1:
-                        print(f'  ACCEPT {path.name} {mode} error={err:.3f}',flush=True)
+                        print(f'{label}  ACCEPT {path.name} {mode} error={err:.3f}',flush=True)
                 except Exception as exc:
                     if glyph is not None:
                         glyph.clear()
                     row.update(status='ERROR',error=str(exc),total_s=time.perf_counter()-t0,
                                attempts_json=json.dumps(getattr(exc,'attempts',[]),allow_nan=False))
                     failed.append(path.name)
-                    print(f'ERROR {path.name}: {exc}',flush=True)
+                    print(f'{label}ERROR {path.name}: {exc}',flush=True)
                 writer.writerow(row)
                 f.flush()
                 if index % 5 == 0 or index == len(refs):
                     avg=sum(r['import_s'] for r in records)/max(1,len(records))
-                    print(f'[{index}/{len(refs)}] Current: {path.name} | Import: {row.get("import_s",0):.3f}s | Average: {avg:.3f}s',flush=True)
-        print(f'\n========== IMPORT REPORT ==========\nImported: {len(records)}\nFailed: {len(failed)}')
+                    print(f'{label}[{index}/{len(refs)}] Current: {path.name} | Import: {row.get("import_s",0):.3f}s | Average: {avg:.3f}s',flush=True)
+        print(f'\n{label}========== IMPORT REPORT ==========\n{label}Imported: {len(records)}\n{label}Failed: {len(failed)}')
         for key in ('create_s','import_s','width_s'):
-            print(f'{key}: {sum(r[key] for r in records):.3f}s')
-        print('Accepted modes:',dict(collections.Counter(r['import_mode'] for r in records)))
-        print('Backend: native; overlap:',args.remove_overlap)
-        print('========== SLOWEST 20 GLYPHS ==========')
+            print(f'{label}{key}: {sum(r[key] for r in records):.3f}s')
+        print(f'{label}Accepted modes: {dict(collections.Counter(r["import_mode"] for r in records))}')
+        print(f'{label}Backend: native; overlap: {args.remove_overlap}')
+        print(f'{label}========== SLOWEST 20 GLYPHS ==========')
         for r in sorted(records,key=lambda r:r['import_s'],reverse=True)[:20]:
-            print(f"{r['glyph']:>10} | {r['import_s']:8.3f}s | {r['size_bytes']:10} bytes | {r['import_mode']}")
+            print(f"{label}{r['glyph']:>10} | {r['import_s']:8.3f}s | {r['size_bytes']:10} bytes | {r['import_mode']}")
         print('Timing CSV:',report,flush=True)
         if failed:
             raise RuntimeError(f'{len(failed)} glyphs failed; no new font generated. See {report}')
@@ -196,12 +225,16 @@ def build(args):
         with tempfile.TemporaryDirectory(prefix='.sealie-ttf-',dir=output.parent) as tmp:
             candidate = Path(tmp)/output.name
             t=time.perf_counter()
-            font.generate(str(candidate))
+            if args.save_sfd:
+                font.save(str(candidate))
+            else:
+                font.generate(str(candidate))
             if not candidate.is_file() or not candidate.stat().st_size:
                 raise RuntimeError('FontForge did not generate a font')
             print(f'Generation time: {time.perf_counter()-t:.2f}s')
             os.replace(candidate,output)
-        print(f'Total time: {time.perf_counter()-start:.2f}s\nSaved: {output}\nRun tools/audit_font.py and tools/audit_fill.py before release.',flush=True)
+        kind = 'SFD shard' if args.save_sfd else 'TTF'
+        print(f'Total time: {time.perf_counter()-start:.2f}s\nSaved {kind}: {output}',flush=True)
     finally:
         font.close()
 
@@ -212,6 +245,9 @@ def main():
     parser.add_argument('svg_dir',nargs='?',type=Path,default=Path('svg'))
     parser.add_argument('output_ttf',nargs='?',type=Path,default=Path('you.ttf'))
     parser.add_argument('--limit',type=int,default=0)
+    parser.add_argument('--selection-file',type=Path,help='JSON file with an exact codepoints array for a process shard')
+    parser.add_argument('--save-sfd',action='store_true',help='Save native SFD instead of generating TTF (internal shard mode)')
+    parser.add_argument('--shard-label',default='',help='Optional label included in progress output')
     parser.add_argument('--codepoint',action='append',type=codepoint,default=[],help='repeat for targeted tests (U+3D1BE)')
     parser.add_argument('--weight',type=int,choices=tuple(PROFILES),default=400)
     parser.add_argument('--accuracy',type=float,default=1.)

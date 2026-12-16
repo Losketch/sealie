@@ -84,18 +84,23 @@ class Weights(unittest.TestCase):
                     d=out/'svg';d.mkdir()
                     for name in ('manifest.json','preprocess-report.csv','preprocess-paths.csv'): (d/name).write_text('{}')
                     build.write_json(d/'preprocess-report.json',{'source_manifest_sha256':build.sha(svg/'manifest.json')})
-                elif args[0]=='fake-fontforge':
-                    path=Path(args[4]);path.write_bytes(b'test');Path(str(path)+'.timings.csv').write_text('test')
+                elif args[0]=='fake-fontforge' and Path(args[2]).name=='svg_to_ttf.py':
+                    path=Path(args[4]);path.write_bytes(b'synthetic sfd')
+                    Path(str(path)+'.timings.csv').write_text('glyph,import_s,status\nU+3D000,0.01,OK\n')
+                elif args[0]=='fake-fontforge' and Path(args[2]).name=='merge_sfd.py':
+                    path=Path(args[4]);path.write_bytes(b'test')
                 else:
                     path=Path(args[3]);ext='.audit.csv' if 'audit_font.py' in args[1] else '.fill.csv'
                     for suffix in (ext,ext+'.json'): Path(str(path)+suffix).write_text('test')
             def woff(path,target,cps,weight): target.write_bytes(b'test')
             with patch.object(build,'source_codepoints',return_value=[CP]), patch.object(build,'run',side_effect=command), patch.object(build,'normalize_metadata'), patch.object(build,'make_woff',side_effect=woff), patch.object(build,'evaluate',return_value={'status':'passed'}), patch.object(build,'TTFont'), patch.object(build,'font_identity'):
-                build.build(svg,out,'fake-fontforge',tuple(PROFILES))
+                with patch.object(build,'partition_glyphs',return_value=([[CP]],[1.0])):
+                    build.build(svg,out,'fake-fontforge',tuple(PROFILES),glyph_workers=1,glyph_shards=1)
             self.assertEqual(sum('svg_preprocess.py' in a[1] for a in calls),1)
-            self.assertEqual([int(a[a.index('--weight')+1]) for a in calls if a[0]=='fake-fontforge'],list(PROFILES))
+            self.assertEqual([int(a[a.index('--weight')+1]) for a in calls if a[0]=='fake-fontforge' and Path(a[2]).name=='svg_to_ttf.py'],list(PROFILES))
             result=build.read_json(out/'native-build-manifest.json')
             self.assertEqual([p['weight'] for p in result['profiles']],list(PROFILES))
+            self.assertEqual([p['weight'] for p in result['glyph_parallelism']],list(PROFILES))
             self.assertEqual(len(result['files']),10)
             self.assertEqual(len(result['reports']),29)
 

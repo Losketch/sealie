@@ -1,4 +1,4 @@
-> **Repository integration (v1.4.0 static weights):** this is the historical v1.3.1 Regular documentation. `svg_to_ttf.py --weight 300|400|500|600|700` selects the pen width; default 400 preserves Regular. The independent audits infer the weight from OS/2 or accept `--weight`. See [the current build and release guide](../../docs/BUILD-STATIC-NATIVE.md) for the full five-weight route. Historical probes remain Regular-only.
+> **Repository integration (v1.5.0 static weights):** this is the historical v1.3.1 Regular documentation. `svg_to_ttf.py --weight 300|400|500|600|700` selects the pen width; default 400 preserves Regular. The independent audits infer the weight from OS/2 or accept `--weight`. See [the current build and release guide](../../docs/BUILD-STATIC-NATIVE.md) for the full five-weight route. Historical probes remain Regular-only.
 
 # Sealie RDP Build Toolkit v1.3.1
 

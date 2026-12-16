@@ -114,7 +114,7 @@ jobs:
         run: |
           mkdir -p build/native-prepared
           tar -xf build/native-transfer/native-prepared.tar -C build/native-prepared
-          python tools/native_contour/build_regular.py --svg-dir svg --prepared-dir build/native-prepared --output build/native-weight --weight "$NATIVE_WEIGHT" --fontforge "$NATIVE_FONTFORGE"
+          python tools/native_contour/build_regular.py --svg-dir svg --prepared-dir build/native-prepared --output build/native-weight --weight "$NATIVE_WEIGHT" --fontforge "$NATIVE_FONTFORGE" --glyph-workers 2 --glyph-shards 4
       - uses: actions/upload-artifact@v4
         if: always()
         with:
