@@ -49,7 +49,7 @@ def read_json(path):
 
 
 def write_json(path, value):
-    path.write_text(json.dumps(value, indent=2, ensure_ascii=False)+'\n', encoding='utf-8')
+    path.write_bytes((json.dumps(value, indent=2, ensure_ascii=False)+'\n').encode('utf-8'))
 
 
 def run(command, allowed=(0,)):
@@ -312,6 +312,22 @@ def combine_shard_timings(paths, target, expected_cps, *, require_complete=True)
     return rows, codepoints
 
 
+def summarize_shard_failures(rows, expected_cps):
+    """Report successful, failed and unreported glyphs without counting ERROR rows as complete."""
+    reported = {int(row['glyph'].removeprefix('U+'), 16) for row in rows}
+    failed = [
+        {'glyph': row.get('glyph'), 'status': row.get('status'), 'error': row.get('error', '')}
+        for row in rows if row.get('status') != 'OK'
+    ]
+    return dict(
+        completed_glyphs=sum(row.get('status') == 'OK' for row in rows),
+        reported_glyphs=len(rows),
+        expected_glyphs=len(expected_cps),
+        failed_glyphs=failed,
+        missing_glyphs=sorted(set(expected_cps) - reported),
+    )
+
+
 def run_glyph_shard(fontforge, derived, sfd_path, selection_path, weight, label):
     return run([fontforge, '-script', HERE/'svg_to_ttf.py', derived, sfd_path,
                 '--font-name', FAMILY, '--weight', weight,
@@ -388,10 +404,11 @@ def build_weight(svg, prepared, out, fontforge, weight, glyph_workers=1, glyph_s
     combined_rows,combined_cps=combine_shard_timings(
         timing_paths,Path(str(ttf)+'.timings.csv'),cps,require_complete=not failures)
     if failures:
-        write_json(shard_root/'shard-failures.json',dict(failures=failures,
-                   completed_glyphs=len(combined_rows),expected_glyphs=len(cps)))
-        for item in shard_rows:
-            (shard_root/item['sfd']).unlink(missing_ok=True)
+        report=summarize_shard_failures(combined_rows,cps)
+        report['failures']=failures
+        write_json(shard_root/'shard-failures.json',report)
+        print(f'Shard failure; retaining completed SFDs for diagnosis under {shard_root}',
+              file=sys.stderr,flush=True)
         raise ValueError(f'FontForge glyph shard failures for {style}: {failures}')
     need(len(combined_rows)==len(cps) and set(combined_cps)==set(cps),
          'Shard timing coverage does not match the prepared SVG manifest')
@@ -402,9 +419,13 @@ def build_weight(svg, prepared, out, fontforge, weight, glyph_workers=1, glyph_s
                 shards=[dict(sfd=item['sfd'],codepoints=item['codepoints']) for item in shard_rows]))
     try:
         merge_glyph_shards(fontforge,merge_manifest,ttf)
-    finally:
-        # SFD files are large intermediates. Keep the selection, plan and per-shard
-        # timings for diagnosis, but do not retain every intermediate font in Artifacts.
+    except Exception:
+        print(f'SFD merge failed; retaining all shard files for diagnosis under {shard_root}',
+              file=sys.stderr,flush=True)
+        raise
+    else:
+        # Remove large intermediates only after a successful merge. Failed merges
+        # retain their SFD inputs in the workflow artifact for direct reproduction.
         for item in shard_rows:
             (shard_root/item['sfd']).unlink(missing_ok=True)
 
@@ -471,7 +492,7 @@ def finish(svg, prepared, out, weight_dirs):
             shutil.copyfile(src,dst)
             need(sha(dst)==r['sha256'], f'Copy integrity failure: {dst}')
     status='needs-review' if any(p['quality']['status']=='needs-review' for p in profiles) else 'passed'
-    result=dict(schema_version=2,toolkit_version='1.5.0',source_commit=m['source_commit'],
+    result=dict(schema_version=2,toolkit_version='1.5.1',source_commit=m['source_commit'],
                 source_svg_manifest_sha256=m['source_svg_manifest_sha256'],derived_svg_manifest_sha256=m['derived_svg_manifest_sha256'],
                 glyph_count=len(cps),family=FAMILY,profiles=profiles,glyph_parallelism=parallelism,status=status,
                 metrics={'upm':1024,'ascent':800,'descent':224},files=files,reports=reports)

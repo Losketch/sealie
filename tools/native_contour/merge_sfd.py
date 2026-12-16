@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import traceback
 
 
 def need(condition, message):
@@ -50,15 +51,15 @@ def merge_and_generate(fontforge, manifest_path, output_path):
     try:
         font.encoding = 'UnicodeFull'
         validate_shard(font, shards[0]['codepoints'], shard_paths[0])
+        merged_codepoints = list(shards[0]['codepoints'])
         for index, path in enumerate(shard_paths[1:], 1):
-            source = fontforge.open(str(path))
-            if source is None:
-                raise RuntimeError(f'FontForge could not open SFD shard: {path}')
-            try:
-                validate_shard(source, shards[index]['codepoints'], path)
-                font.mergeFonts(source)
-            finally:
-                source.close()
+            print(f'MERGE shard {index + 1}/{len(shard_paths)}: {path.name}', flush=True)
+            # Use FontForge's filename overload. It loads the source SFD inside
+            # FontForge and manages that temporary SplineFont internally; do not
+            # keep a second Python font object open across mergeFonts().
+            font.mergeFonts(str(path))
+            merged_codepoints.extend(shards[index]['codepoints'])
+            validate_shard(font, sorted(merged_codepoints), f'after merging {path.name}')
 
         encoded = [glyph.unicode for glyph in font.glyphs() if glyph.unicode is not None and glyph.unicode >= 0]
         actual = sorted(encoded)
@@ -75,6 +76,7 @@ def merge_and_generate(fontforge, manifest_path, output_path):
         need(not wrong_widths, f'Merged glyph advances differ from 1024: {wrong_widths[:12]}')
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
+        print(f'GENERATE merged TTF: {output_path}', flush=True)
         with tempfile.TemporaryDirectory(prefix='.sealie-merge-', dir=output_path.parent) as tmp:
             candidate = Path(tmp) / output_path.name
             font.generate(str(candidate))
@@ -84,7 +86,20 @@ def merge_and_generate(fontforge, manifest_path, output_path):
         print(f'Merged {len(shard_paths)} SFD shards: {len(actual)} glyphs -> {output_path}', flush=True)
         return len(actual)
     finally:
-        font.close()
+        # A close failure after a successful generate is a cleanup warning, not
+        # a reason to discard the TTF: the downstream FontTools audits validate it.
+        # Preserve an earlier merge/generate exception if cleanup also fails.
+        had_active_exception = sys.exc_info()[0] is not None
+        try:
+            print('CLOSE merged FontForge font', flush=True)
+            font.close()
+        except Exception as close_error:
+            output_ready = output_path.is_file() and output_path.stat().st_size > 0
+            if output_ready or had_active_exception:
+                print(f'WARNING: FontForge close failed after merge: {close_error}',
+                      file=sys.stderr, flush=True)
+            else:
+                raise
 
 
 def main(argv=None):
@@ -101,4 +116,5 @@ if __name__ == '__main__':
         main()
     except Exception as exc:
         print(f'ERROR: {exc}', file=sys.stderr, flush=True)
+        traceback.print_exc()
         raise SystemExit(1)

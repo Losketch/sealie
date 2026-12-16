@@ -13,6 +13,14 @@ from native_contour.build_regular import record, sha, write_json
 
 
 class DirectRelease(unittest.TestCase):
+    def test_build_json_writer_uses_lf(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'manifest.json'
+            write_json(path, {'glyphs': []})
+            data = path.read_bytes()
+            self.assertTrue(data.endswith(b'\n'))
+            self.assertNotIn(b'\r', data)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

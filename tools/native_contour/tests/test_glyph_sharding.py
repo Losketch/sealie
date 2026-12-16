@@ -88,6 +88,18 @@ class Partitioning(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'Duplicate glyphs'):
                 build.combine_shard_timings([a,b],out,[0x3D000,0x3D001])
 
+    def test_failure_summary_counts_only_successful_glyphs(self):
+        rows=[
+            {'glyph':'U+3D000','status':'OK','error':''},
+            {'glyph':'U+3D001','status':'ERROR','error':'open or empty output contour'},
+        ]
+        report=build.summarize_shard_failures(rows,[0x3D000,0x3D001,0x3D002])
+        self.assertEqual(report['completed_glyphs'],1)
+        self.assertEqual(report['reported_glyphs'],2)
+        self.assertEqual(report['expected_glyphs'],3)
+        self.assertEqual(report['failed_glyphs'],[{'glyph':'U+3D001','status':'ERROR','error':'open or empty output contour'}])
+        self.assertEqual(report['missing_glyphs'],[0x3D002])
+
     def test_selection_file_accepts_integer_and_u_plus_values(self):
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/'selection.json'
@@ -107,6 +119,7 @@ class FakeFont:
         self._glyphs=list(glyphs)
         self.catalog=catalog or {}
         self.em=1024;self.ascent=800;self.descent=224;self.closed=False;self.merged=[]
+        self.close_error=None
 
     def glyphs(self):
         return iter(self._glyphs)
@@ -125,18 +138,22 @@ class FakeFont:
 
     def close(self):
         self.closed=True
+        if self.close_error:
+            raise RuntimeError(self.close_error)
 
 
 class FakeFontForge:
     def __init__(self, base_path, base, catalog):
         self.base_path=str(base_path);self.base=base;self.catalog=catalog;self.font=None;self.opened=[]
+        self.close_error=None
 
     def open(self, path):
         path=str(path);self.opened.append(path)
-        if path==self.base_path:
-            self.font=FakeFont(self.base,self.catalog)
-            return self.font
-        return FakeFont(self.catalog.get(path,[]),self.catalog)
+        if path!=self.base_path:
+            raise AssertionError(f'Source shards must be merged by filename, not opened as Python font objects: {path}')
+        self.font=FakeFont(self.base,self.catalog)
+        self.font.close_error=self.close_error
+        return self.font
 
 
 class MergeSFD(unittest.TestCase):
@@ -154,7 +171,24 @@ class MergeSFD(unittest.TestCase):
             ff=FakeFontForge(root/'a.sfd',[FakeGlyph(-1),FakeGlyph(0x3D000)],catalog)
             output=root/'merged.ttf'
             self.assertEqual(merge_sfd.merge_and_generate(ff,path,output),3)
-            self.assertTrue(output.is_file());self.assertEqual(len(ff.font.merged),1);self.assertTrue(ff.font.closed)
+            self.assertTrue(output.is_file());self.assertEqual(ff.font.merged,[str(root/'b.sfd')]);self.assertEqual(ff.opened,[str(root/'a.sfd')]);self.assertTrue(ff.font.closed)
+
+    def test_close_error_after_generate_is_nonfatal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            for name in ('a.sfd','b.sfd'):(root/name).write_text('fixture')
+            expected=[0x3D000,0x3D001]
+            manifest={'expected_codepoints':expected,'shards':[
+                {'sfd':'a.sfd','codepoints':[0x3D000]},
+                {'sfd':'b.sfd','codepoints':[0x3D001]},
+            ]}
+            path=root/'merge.json';build.write_json(path,manifest)
+            catalog={str(root/'b.sfd'):[FakeGlyph(0x3D001)]}
+            ff=FakeFontForge(root/'a.sfd',[FakeGlyph(-1),FakeGlyph(0x3D000)],catalog)
+            ff.close_error='simulated FontViewClose cleanup error'
+            output=root/'merged.ttf'
+            self.assertEqual(merge_sfd.merge_and_generate(ff,path,output),2)
+            self.assertTrue(output.is_file())
 
     def test_rejects_overlapping_assignments_before_open(self):
         with tempfile.TemporaryDirectory() as tmp:

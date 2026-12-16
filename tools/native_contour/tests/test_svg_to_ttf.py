@@ -113,10 +113,77 @@ class TestNative(unittest.TestCase):
         g=Glyph()
         with patch.object(m,'build_layer',side_effect=[(make_layer(BAD),[])]*4+[(make_layer(REF),[])]):
             mode,opts,attempts=m.stroke_adaptive(FF,g,[],REF);self.assertEqual((mode,opts['simplify'],len(attempts)),('no-simplify',False,5))
+    def test_contour_exhaustion_falls_back_to_layer_for_whole_glyph(self):
+        g=Glyph()
+        calls=[]
+        def candidate(*args, **kwargs):
+            calls.append(kwargs['removeoverlap'])
+            if kwargs['removeoverlap']=='contour':
+                raise RuntimeError('contour rejected')
+            return make_layer(REF), []
+        with patch.object(m,'build_layer',side_effect=candidate):
+            mode,opts,attempts=m.stroke_adaptive(FF,g,[],REF)
+        self.assertEqual(mode,'accuracy-100')
+        self.assertEqual(calls,['contour']*5+['layer'])
+        self.assertEqual([row['removeoverlap'] for row in attempts],['contour']*5+['layer'])
+        self.assertEqual(attempts[-1]['status'],'OK')
+        self.assertEqual(m.bounds(g),REF)
+
+    def test_contour_success_does_not_try_layer(self):
+        g=Glyph()
+        with patch.object(m,'build_layer',return_value=(make_layer(REF),[])) as build:
+            mode,opts,attempts=m.stroke_adaptive(FF,g,[],REF)
+        self.assertEqual((mode,len(attempts)),('accuracy-100',1))
+        self.assertEqual(build.call_count,1)
+        self.assertEqual(build.call_args.kwargs['removeoverlap'],'contour')
+
+    def test_layer_fallback_can_be_disabled(self):
+        g=Glyph()
+        with patch.object(m,'build_layer',side_effect=RuntimeError('contour rejected')) as build:
+            with self.assertRaisesRegex(RuntimeError,'overlap modes: contour'):
+                m.stroke_adaptive(FF,g,[],REF,overlap_fallback=False)
+        self.assertEqual(build.call_count,5)
+        self.assertFalse(g.foreground)
+
+    def test_no_retry_still_allows_one_layer_fallback_attempt(self):
+        g=Glyph()
+        calls=[]
+        def candidate(*args, **kwargs):
+            calls.append(kwargs['removeoverlap'])
+            if kwargs['removeoverlap']=='contour':
+                raise RuntimeError('contour rejected')
+            return make_layer(REF), []
+        with patch.object(m,'build_layer',side_effect=candidate):
+            mode,opts,attempts=m.stroke_adaptive(FF,g,[],REF,retry=False)
+        self.assertEqual(mode,'accuracy-100')
+        self.assertEqual(calls,['contour','layer'])
+        self.assertEqual(len(attempts),2)
+
+    def test_explicit_layer_does_not_trigger_another_fallback(self):
+        g=Glyph()
+        with patch.object(m,'build_layer',return_value=(make_layer(REF),[])) as build:
+            m.stroke_adaptive(FF,g,[],REF,removeoverlap='layer')
+        self.assertEqual(build.call_count,1)
+        self.assertEqual(build.call_args.kwargs['removeoverlap'],'layer')
+
+    def test_both_overlap_modes_exhausted_fail_the_glyph(self):
+        g=Glyph()
+        calls=[]
+        def candidate(*args, **kwargs):
+            calls.append(kwargs['removeoverlap'])
+            raise RuntimeError(f"{kwargs['removeoverlap']} rejected")
+        with patch.object(m,'build_layer',side_effect=candidate):
+            with self.assertRaisesRegex(RuntimeError,'overlap modes: contour, layer') as caught:
+                m.stroke_adaptive(FF,g,[],REF)
+        self.assertEqual(calls,['contour']*5+['layer']*5)
+        self.assertEqual(len(caught.exception.attempts),10)
+        self.assertFalse(g.foreground)
+
     def test_failure_clears(self):
         g=Glyph()
         with patch.object(m,'build_layer',return_value=(make_layer(BAD),[])):
-            with self.assertRaises(RuntimeError) as e:m.stroke_adaptive(FF,g,[],REF,retry=False)
+            with self.assertRaises(RuntimeError) as e:m.stroke_adaptive(
+                FF,g,[],REF,retry=False,overlap_fallback=False)
             self.assertFalse(g.foreground);self.assertEqual(len(e.exception.attempts),1)
     def test_exception_retry(self):
         g=Glyph()

@@ -21,7 +21,7 @@ from native_stroke import parse_strokes, build_layer
 
 from weight_profiles import PROFILES, profile
 
-VERSION = '1.5.0'
+VERSION = '1.5.1'
 
 
 def import_modes(accuracy=1.0, retry=True, simplify=True):
@@ -40,39 +40,58 @@ def bounds(glyph):
 
 
 def stroke_adaptive(ff, glyph, strokes, expected, *, accuracy=1., tolerance=2., retry=True,
-                    simplify=True, extrema=False, removeoverlap='contour', trace=False):
-    """Rebuild the entire candidate on retry, without touching accepted glyphs."""
+                    simplify=True, extrema=False, removeoverlap='contour',
+                    overlap_fallback=True, trace=False):
+    """Rebuild a whole glyph for each attempt; optionally fall back contour -> layer."""
     if glyph.foreground.is_quadratic:
         raise ValueError('Native Stroke requires cubic foreground (as in the verified probe)')
+
     attempts = []
-    for mode, options in import_modes(accuracy, retry, simplify):
-        start = time.perf_counter()
-        row = {'mode':mode, **options, 'removeoverlap':removeoverlap, 'extrema':extrema}
-        try:
-            layer, strokes_report = build_layer(ff, strokes, tolerance=tolerance, trace=trace,
-                extrema=extrema, removeoverlap=removeoverlap, **options)
-            row['strokes'] = strokes_report
-            glyph.setLayer(layer, 1)
-            actual = bounds(glyph)
-            err, outward, inward = errors(actual, expected)
-            row.update(bounds=actual if actual is not None and all(map(math.isfinite, actual)) else None,
-                       error=err if math.isfinite(err) else None,
-                       outward=outward if math.isfinite(outward) else None,
-                       inward=inward if math.isfinite(inward) else None)
-            if err <= tolerance and actual[1] >= -DESCENT and actual[3] <= ASCENT:
-                row.update(status='OK', seconds=time.perf_counter()-start)
+    overlap_modes = [removeoverlap]
+    if overlap_fallback and removeoverlap == 'contour':
+        overlap_modes.append('layer')
+
+    for overlap_index, overlap_mode in enumerate(overlap_modes):
+        for mode, options in import_modes(accuracy, retry, simplify):
+            start = time.perf_counter()
+            row = {'mode':mode, **options, 'removeoverlap':overlap_mode, 'extrema':extrema}
+            try:
+                # Always rebuild every source stroke. Never reuse a partial layer from
+                # a failed attempt or mix contour/layer output within one glyph.
+                layer, strokes_report = build_layer(
+                    ff, strokes, tolerance=tolerance, trace=trace,
+                    extrema=extrema, removeoverlap=overlap_mode, **options)
+                row['strokes'] = strokes_report
+                glyph.setLayer(layer, 1)
+                actual = bounds(glyph)
+                err, outward, inward = errors(actual, expected)
+                row.update(
+                    bounds=actual if actual is not None and all(map(math.isfinite, actual)) else None,
+                    error=err if math.isfinite(err) else None,
+                    outward=outward if math.isfinite(outward) else None,
+                    inward=inward if math.isfinite(inward) else None)
+                if err <= tolerance and actual[1] >= -DESCENT and actual[3] <= ASCENT:
+                    row.update(status='OK', seconds=time.perf_counter()-start)
+                    attempts.append(row)
+                    return mode, options, attempts
+                raise ValueError(f'glyph bounds mismatch: error={err:.3f} bounds={actual}')
+            except Exception as e:
+                row.update(status='ERROR', exception=str(e), seconds=time.perf_counter()-start)
+                if hasattr(e, 'stroke_records'):
+                    row['strokes'] = e.stroke_records
                 attempts.append(row)
-                return mode, options, attempts
-            raise ValueError(f'glyph bounds mismatch: error={err:.3f} bounds={actual}')
-        except Exception as e:
-            row.update(status='ERROR', exception=str(e), seconds=time.perf_counter()-start)
-            if hasattr(e, 'stroke_records'):
-                row['strokes'] = e.stroke_records
-            attempts.append(row)
-            glyph.clear()
-            print(f'  RETRY U+{glyph.unicode:X} {mode}: {e}',flush=True)
+                glyph.clear()
+                print(f'  RETRY U+{glyph.unicode:X} {mode} ({overlap_mode}): {e}', flush=True)
+
+        if overlap_index + 1 < len(overlap_modes):
+            print(
+                f'  FALLBACK U+{glyph.unicode:X}: all {overlap_mode} attempts failed; '
+                f'rebuilding whole glyph with {overlap_modes[overlap_index + 1]}',
+                flush=True)
+
     glyph.clear()
-    exc = RuntimeError('No acceptable native outline')
+    tried = ', '.join(overlap_modes)
+    exc = RuntimeError(f'No acceptable native outline after overlap modes: {tried}')
     exc.attempts = attempts
     raise exc
 
@@ -100,7 +119,8 @@ def configure_font(font, name, weight=400):
 
 
 FIELDS = ['glyph','file','size_bytes','create_s','import_s','width_s','total_s','import_mode','accuracy',
-          'simplify','attempt_count','removeoverlap','extrema','source_strokes','contours','points','bounds_error','outward_error','inward_error',
+          'simplify','attempt_count','requested_removeoverlap','removeoverlap','overlap_fallback',
+          'overlap_fallback_attempted','extrema','source_strokes','contours','points','bounds_error','outward_error','inward_error',
           'expected_xmin','expected_ymin','expected_xmax','expected_ymax','xmin','ymin','xmax','ymax',
           'svg_sha256','weight','pen_width','status','error','attempts_json']
 
@@ -172,6 +192,7 @@ def build(args):
                        'svg_sha256':digest, 'weight':args.weight, 'pen_width':profile(args.weight)[1], 'source_strokes':len(strokes), **dict(zip(('expected_xmin','expected_ymin','expected_xmax','expected_ymax'),expected))}
                 t0 = time.perf_counter()
                 glyph = None
+                attempts = []
                 try:
                     if args.trace_imports or args.trace_strokes:
                         print(f'{label}BEGIN {path.name}',flush=True)
@@ -181,7 +202,9 @@ def build(args):
                     mode, options, attempts = stroke_adaptive(
                         fontforge,glyph,strokes,expected,accuracy=args.accuracy,tolerance=args.bounds_tolerance,
                         retry=not args.no_retry,simplify=not args.no_simplify,extrema=args.extrema,
-                        removeoverlap=args.remove_overlap,trace=args.trace_strokes)
+                        removeoverlap=args.remove_overlap,
+                        overlap_fallback=not args.no_overlap_fallback,
+                        trace=args.trace_strokes)
                     t2 = time.perf_counter()
                     glyph.width = ADVANCE
                     t3 = time.perf_counter()
@@ -189,9 +212,16 @@ def build(args):
                     if actual is None or actual[1] < -DESCENT or actual[3] > ASCENT:
                         raise RuntimeError(f'Outline exceeds fixed vertical metrics: {actual}')
                     err,outward,inward = errors(actual,expected)
+                    accepted_overlap = attempts[-1]['removeoverlap']
+                    fallback_attempted = any(
+                        attempt['removeoverlap'] != args.remove_overlap for attempt in attempts)
                     row.update(import_s=t2-t1,width_s=t3-t2,total_s=t3-t0,import_mode=mode,
                                accuracy=options['accuracy'],simplify=options['simplify'],attempt_count=len(attempts),
-                               removeoverlap=args.remove_overlap,extrema=args.extrema,contours=len(glyph.foreground),points=sum(len(c) for c in glyph.foreground),
+                               requested_removeoverlap=args.remove_overlap,
+                               removeoverlap=accepted_overlap,
+                               overlap_fallback=(accepted_overlap != args.remove_overlap),
+                               overlap_fallback_attempted=fallback_attempted,
+                               extrema=args.extrema,contours=len(glyph.foreground),points=sum(len(c) for c in glyph.foreground),
                                bounds_error=err,outward_error=outward,inward_error=inward,status='OK',
                                attempts_json=json.dumps(attempts,allow_nan=False))
                     row.update(zip(('xmin','ymin','xmax','ymax'),actual))
@@ -201,8 +231,16 @@ def build(args):
                 except Exception as exc:
                     if glyph is not None:
                         glyph.clear()
+                    failed_attempts = getattr(exc, 'attempts', attempts)
                     row.update(status='ERROR',error=str(exc),total_s=time.perf_counter()-t0,
-                               attempts_json=json.dumps(getattr(exc,'attempts',[]),allow_nan=False))
+                               attempt_count=len(failed_attempts),
+                               requested_removeoverlap=args.remove_overlap,
+                               removeoverlap='',
+                               overlap_fallback=False,
+                               overlap_fallback_attempted=any(
+                                   attempt.get('removeoverlap') != args.remove_overlap
+                                   for attempt in failed_attempts),
+                               attempts_json=json.dumps(failed_attempts,allow_nan=False))
                     failed.append(path.name)
                     print(f'{label}ERROR {path.name}: {exc}',flush=True)
                 writer.writerow(row)
@@ -214,7 +252,13 @@ def build(args):
         for key in ('create_s','import_s','width_s'):
             print(f'{label}{key}: {sum(r[key] for r in records):.3f}s')
         print(f'{label}Accepted modes: {dict(collections.Counter(r["import_mode"] for r in records))}')
-        print(f'{label}Backend: native; overlap: {args.remove_overlap}')
+        print(f'{label}Accepted overlap modes: {dict(collections.Counter(r["removeoverlap"] for r in records))}')
+        fallback_glyphs = [r['glyph'] for r in records if r['overlap_fallback']]
+        print(f'{label}Layer fallbacks: {len(fallback_glyphs)} / {len(records)}')
+        if fallback_glyphs:
+            print(f'{label}Fallback glyphs: {", ".join(fallback_glyphs[:30])}' +
+                  (' ...' if len(fallback_glyphs) > 30 else ''), flush=True)
+        print(f'{label}Backend: native; requested overlap: {args.remove_overlap}')
         print(f'{label}========== SLOWEST 20 GLYPHS ==========')
         for r in sorted(records,key=lambda r:r['import_s'],reverse=True)[:20]:
             print(f"{label}{r['glyph']:>10} | {r['import_s']:8.3f}s | {r['size_bytes']:10} bytes | {r['import_mode']}")
@@ -254,7 +298,10 @@ def main():
     parser.add_argument('--bounds-tolerance',type=float,default=2.)
     parser.add_argument('--no-retry',action='store_true',help='Only use requested accuracy; diagnostic')
     parser.add_argument('--no-simplify',action='store_true',help='Disable internal Stroke simplification on every attempt')
-    parser.add_argument('--remove-overlap',choices=('contour','layer','none'),default='contour',help='Native overlap mode; layer/none for diagnostics only')
+    parser.add_argument('--remove-overlap',choices=('contour','layer','none'),default='contour',
+                        help='Native overlap mode; contour is primary and automatically falls back to layer')
+    parser.add_argument('--no-overlap-fallback',action='store_true',
+                        help='Disable automatic whole-glyph contour-to-layer fallback')
     parser.add_argument('--extrema',action='store_true',help='Enable Stroke extrema insertion (diagnostic)')
     parser.add_argument('--trace-strokes',action='store_true',help='Trace each source stroke; useful for native warnings')
     parser.add_argument('--trace-imports',action='store_true',help='Log each glyph before import for native warning attribution')
